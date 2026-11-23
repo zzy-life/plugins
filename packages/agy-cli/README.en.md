@@ -8,6 +8,12 @@ an `agy` process.
 **[中文 → README.md](README.md)** · Provenance, licensing and migration notes:
 [NOTICE.md](NOTICE.md)
 
+See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for the selective sync with
+`magpie-community/plugins`, excluded changes and acceptance status (researched
+2026-11-20; maintained 2026-11-21). This is not a whole-package upgrade. Existing
+cloak, synonym and prompt rewriting/delivery, prompt-related 429 classification,
+and agent/MCP defenses are preserved.
+
 ## What it is
 
 The plugin runs as a Magpie provider. A client sends an Anthropic Messages
@@ -17,10 +23,9 @@ response.
 
 - The work is done by the real agy CLI over the ACP channel it ships with. The
   ACP handshake's `clientInfo` is the plugin's own package name and version
-  (`opencode-agy-cli-auth`), not Zed or any other editor. The plugin calls
-  Google's endpoints itself in one case only: when agy refuses `/usage` for
-  the account's region, it reads the quota the way agy does (see "Usage
-  quota").
+  (`opencode-agy-cli-auth`), not Zed or any other editor. Direct calls to Google's
+  endpoints are only for quota reads: a region-refusal fallback, or a renewable
+  token nearing expiry to avoid a CLI run that might open sign-in (see "Usage quota").
 - Tools that belong to the client, such as file reads, writes and shell commands,
   are exposed to the model over MCP. The plugin returns tool calls to the client
   for execution. The client sends results in a later request, and the plugin
@@ -133,7 +138,7 @@ prefill run; the models a client gets remain agy's decision.
   than 1.1.11 for usage queries too, because those builds can treat `/usage` as
   an ordinary model prompt.
 - **Auto-update**: the agy processes the plugin starts get
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true` by default, so the processes in the pool
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` by default, so concurrent request processes
   don't update one binary under each other. agy runs you start yourself are not
   affected and update as usual. If you set `AGY_CLI_DISABLE_AUTO_UPDATE`
   yourself (`false` included), the plugin passes your value on as written. If
@@ -188,14 +193,14 @@ After installing, sign in from Magpie; no terminal needed.
 
 ## Concurrency
 
-- The plugin's own pool is capped by `AGY_BRIDGE_MAX_PROCS`, which defaults to 16
-  agy processes.
+- `AGY_BRIDGE_MAX_PROCS` caps concurrent agy processes at 16 by default. Each
+  request uses an independent process and ACP session, terminated when the
+  response ends; processes and sessions are not reused across requests.
 - Magpie's Providers page has its own Concurrency field that accepts 0 to 1000,
   where 0 means no limit. A value set there overrides the default of 16 that the
   plugin declares in `magpie.maxConcurrency`.
-- When the pool is full and no process can be evicted, the plugin answers with
-  HTTP 503. Keep the two numbers aligned: if the Providers page allows more
-  concurrent requests than the pool holds, the extra ones will get 503.
+- When all process slots are occupied, the plugin answers with HTTP 503. Keep
+  the two numbers aligned: requests beyond the plugin's process cap get 503.
 
 ## Platforms
 
@@ -225,6 +230,13 @@ it: with agy's stored sign-in it asks Google's Code Assist server
 An access token about to end is renewed in memory and never stored. If that
 read fails too, the account shows agy's refusal and no numbers.
 
+A renewable token nearing expiry also selects this direct quota path instead of
+agy print, avoiding a possible browser sign-in. `invalid_grant` is an authentication
+failure; renewal does not write credentials or change generation authentication.
+Failure backoff is tied to credentials and the agy path. A missing CLI is not held
+in long backoff, so the next query can retry after installation. Post-integration
+verification of these usage changes is tracked in [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md).
+
 A signed-out agy opens Google's sign-in page in the browser when it runs, so
 before running agy for usage or the model list, the plugin looks at agy's stored
 sign-in in the system keychain (macOS) or Credential Manager (Windows) and only
@@ -238,7 +250,7 @@ usage reads wait 10 minutes before the next try, doubling up to 6 hours.
 | Name | Default value | What it does |
 |---|---|---|
 | `AGY_PATH` | PATH lookup | Path to the agy executable |
-| `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum number of agy processes in the pool |
+| `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum concurrent per-request agy processes |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to stop forwarding thought summaries |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `AGY_BRIDGE_MINIMAL_AGENT` | off | Set to `1` to drop agy's own prompt components; see "Minimal agent" below |
@@ -246,6 +258,10 @@ usage reads wait 10 minutes before the next try, doubling up to 6 hours.
 | `AGY_BRIDGE_IDLE_MS` | 600000 | How long a process may sit idle before it is reclaimed |
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | State file path |
 | `AGY_BRIDGE_START_TIMEOUT_MS` / `_TURN_TIMEOUT_MS` | 60 s / 5 min | Limits for process startup and agy silence |
+| `AGY_BRIDGE_REQUEST_TIMEOUT_MS` | 0 (off) | Optional total generation request deadline in milliseconds, covering catalog wait, startup and generation until response completion; expiry is reported as 504 |
+| `AGY_BRIDGE_MAX_PENDING_BYTES` | 8388608 (8 MiB) | Byte cap on internal unread events, not cumulative output length; overflow is an explicit error |
+| `AGY_BRIDGE_TELEMETRY` | telemetry disabled when help supports it | Adds `--disable-telemetry` when supported; set to `1` to restore upstream diagnostic telemetry |
+| `AGY_BRIDGE_EVENTS` | on | Set to `0` to disable bridge event logs, including request-end summaries |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte budget for the replayed history prompt |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query, capped at 18000 |
 | `AGY_BRIDGE_STORED_SIGNIN` | unset | `skip` stops the plugin from reading agy's stored sign-in |
@@ -253,6 +269,32 @@ usage reads wait 10 minutes before the next try, doubling up to 6 hours.
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | `true` for the plugin's agy processes | agy's own variable. When you set it, agy gets your value; see "Requirements" |
 | `AGY_BRIDGE_PREFILL` | on | Set to `0` to restore the stock 400 reject for assistant prefill tails; see "Assistant prefill" |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | English system note | The note line rendered before a prefill fragment (sent to the model) |
+
+## Output, cancellation and limits
+
+- The default thinking level is **medium**; an explicit variant or
+  `AGY_BRIDGE_EFFORT` can override it.
+- Both a `Request` object's body/signal and fetch init body/signal are supported;
+  explicit init values take precedence. Real proxy disconnect propagation still
+  requires manual integration testing.
+- SSE is consumed on demand. `AGY_BRIDGE_MAX_PENDING_BYTES` bounds internal unread
+  events, not total output: long text that is being consumed is not cut off when
+  its cumulative size exceeds 8 MiB. This is not a total memory cap. Overflow
+  terminates the request with an error, never a fabricated normal completion.
+- The total deadline is off by default, avoiding a new fixed time limit on long
+  output. When enabled, continued output does not extend it. After SSE headers
+  have been sent, expiry is represented by an in-stream error rather than a
+  change to the already-sent HTTP status.
+- Client `max_tokens` is **not currently forwarded and is not guaranteed to take
+  effect**. Catalog `limit` values are declarations, not enforced output caps.
+  The plugin does not hard-truncate text to those values; filtering runtime
+  notices does not raise upstream output limits.
+- Abnormal empty replies are detected without an automatic follow-up prompt.
+  Valid tool calls are not empty replies; a completely blank normal `end_turn`
+  is still allowed.
+
+The API protocol is unchanged. See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for sync
+choices, reported test results and pending acceptance checks.
 
 ## Minimal agent (`AGY_BRIDGE_MINIMAL_AGENT=1`)
 
@@ -311,8 +353,8 @@ off unless you turn it on.
   then /logout and /login); use a personal Google account (@gmail.com) rather
   than a Workspace one; unset `AGY_ADC_AUTH` if it is set; turn off a VPN or
   proxy that puts you in a region Antigravity isn't offered in.
-- **HTTP 503**: the pool is full. Raise `AGY_BRIDGE_MAX_PROCS` and the Providers
-  page Concurrency, or reduce the number of simultaneous sessions.
+- **HTTP 503**: all concurrent process slots are occupied. Raise
+  `AGY_BRIDGE_MAX_PROCS` and the Providers page Concurrency, or reduce simultaneous requests.
 - **Usage shows "Limits not available" or a version error**: that window has no
   measurable data. For a version error, upgrade agy to 1.1.11 or later.
 - **Image requests return HTTP 400**: the running agy does not advertise image
@@ -338,11 +380,19 @@ off unless you turn it on.
 
 ```sh
 bun test packages/agy-cli        # from the repo root
+bun test ./packages/agy-cli/cloak.test.mjs # imports bun:test; do not use node
 bun scripts/check.mjs agy-cli
 ```
 
 The tests run the full ACP and MCP path against a fake agy (an ACP stdio server
 under `test/`), so they never start the real agy and use no quota.
+
+Simulated regression results on 2026-11-21: output-reliability passed 17,
+lifecycle passed 19, catalog passed 41, and cloak passed 8. Usage passed 37 with
+three simulated Windows-only cases skipped. See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)
+for commands and acceptance boundaries. Three older usage-settlement tool scripts
+still assume removed same-session continuation; the entire historical suite is
+not claimed to pass. Real proxy disconnects and account flows need manual testing.
 
 ## License
 

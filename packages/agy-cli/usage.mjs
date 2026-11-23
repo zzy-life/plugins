@@ -62,6 +62,27 @@ export const LICENSE_REFUSED = "Google refuses this Google account for Antigravi
   "with a personal Google account (@gmail.com) rather than a Workspace one; unset AGY_ADC_AUTH " +
   "if it is set; and turn off a VPN or proxy that puts you in a region Antigravity isn't offered in."
 
+const ACCOUNT_DISABLED_REFUSAL = /(?:PERMISSION_DENIED \(code 403\):\s*)?This service has been disabled in this account for violation of Terms of Service\. Please submit an appeal to continue using this product\./
+export const ACCOUNT_DISABLED_REFUSED = "Google has disabled this account's access to Antigravity for violating the Terms of Service (HTTP 403). Submit an appeal with Google before using this account again."
+
+export function verifyLinkIn(output) {
+  const said = String(output ?? "").replace(/\\u0026/g, "&").replace(/&amp;/g, "&")
+  const named = /"?validation_?(?:link|url)"?\s*[:=]\s*"?(https:\/\/[^\s"'\\<>]+)/i.exec(said)
+  const printed = /in your browser to continue:\s*(https:\/\/[^\s"'\\<>]+)/i.exec(said)
+  const link = (named?.[1] || printed?.[1] || "").replace(/[).,;\]}]+$/, "")
+  try {
+    const url = new URL(link)
+    if (url.protocol === "https:" && url.host) return link
+  } catch {}
+  return ""
+}
+
+export function verifyRefused(link) {
+  const message = "this Google account needs to be verified"
+  if (link) return `${message}: open ${link} in a browser signed in to it, verify it, then try again`
+  return `${message}: open the Antigravity app, or run agy in a terminal, signed in to it and complete verification, then try again`
+}
+
 // agyRefusal is what to tell the user when agy's output says Google turned
 // the account away at its eligibility check, or "" when it doesn't: the
 // license refusal (#3501), or any other refusal of the check that isn't a
@@ -71,6 +92,10 @@ export const LICENSE_REFUSED = "Google refuses this Google account for Antigravi
 export function agyRefusal(output) {
   const said = withoutDiagnostics(String(output ?? ""))
   if (LICENSE_REFUSAL.test(said)) return LICENSE_REFUSED
+  if (ACCOUNT_DISABLED_REFUSAL.test(said)) return ACCOUNT_DISABLED_REFUSED
+  if (/please verify your account in your browser to continue|verification required\. please complete verification|verify your account to continue/i.test(said)) {
+    return verifyRefused(verifyLinkIn(said))
+  }
   if (!ELIGIBILITY.test(said) || NETWORK.test(said)) return ""
   const line = said.split(/\r?\n/).map(l => l.trim().replace(/^error:\s*/i, "")).find(l => ELIGIBILITY.test(l)) || ""
   return `Google refuses this account for Antigravity: ${line.slice(0, 400)}. agy itself gets the same answer. ` +
@@ -344,6 +369,9 @@ export async function readQuotaDirect({
     })
     let fresh
     try { fresh = JSON.parse(await res.text()) } catch {}
+    if ((res.status === 400 || res.status === 401) && fresh?.error === "invalid_grant") {
+      throw new UsageError("agy's stored sign-in couldn't be renewed.", { kind: "auth" })
+    }
     access = res.ok ? text(fresh?.access_token) : ""
     if (!access) throw new UsageError("agy's stored sign-in couldn't be renewed.")
   }
@@ -372,6 +400,7 @@ export async function fetchUsage(agy, {
   signal,
   tempRoot = os.tmpdir(),
   quota = readQuotaDirect,
+  direct = false,
 } = {}) {
   if (!agy) throw new UsageError("agy CLI not found. Install it and run `agy` once to sign in.")
   const deadline = Date.now() + timeout(timeoutMs)
@@ -409,6 +438,10 @@ export async function fetchUsage(agy, {
     })
     if (version.code !== 0) throw commandFailure(version.stderr)
     if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
+    if (direct) {
+      const data = await quota({ env, version: version.stdout.trim(), deadline, signal })
+      return parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
+    }
     const result = await run(agy, ["-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options)
     let report
     try { report = JSON.parse(result.stdout) } catch {}
@@ -493,13 +526,15 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (why) return expired(why)
     if (isDead(stored)) return expired("agy's sign-in no longer works")
     const key = stored?.state === "present" ? stored.fp : "unknown"
-    if (held && held.key === key && now() < held.until) {
-      return { windows: [], error: held.error, signIn: held.auth ? "expired" : "kept" }
-    }
+    let agy
     try {
-      const agy = resolveAgy()
+      agy = resolveAgy()
+      if (agy && held && held.key === key && held.agy === agy && now() < held.until) {
+        return { windows: [], error: held.error, signIn: held.auth ? "expired" : "kept" }
+      }
+      const direct = stored?.state === "present" && stored.canRenew && stored.expiresAt > 0 && stored.expiresAt - now() < 2 * 60 * 1000
       if (!pending.has(agy)) {
-        const query = fetchUsage(agy, fetchOptions).finally(() => {
+        const query = fetchUsage(agy, { ...fetchOptions, direct }).finally(() => {
           if (pending.get(agy) === query) pending.delete(agy)
         })
         pending.set(agy, query)
@@ -518,8 +553,8 @@ export function createUsageReader(resolveAgy, options = {}) {
         noteDead(stored)
         return expired("agy's sign-in no longer works")
       }
-      const n = held?.key === key ? held.n + 1 : 1
-      held = { key, n, until: now() + backoff(n), error: message, auth }
+      const n = held?.key === key && held.agy === agy ? held.n + 1 : 1
+      held = agy ? { key, agy, n, until: now() + backoff(n), error: message, auth } : null
       if (auth) saidExpired = true
       return { windows: [], error: message, signIn: auth ? "expired" : "kept" }
     }

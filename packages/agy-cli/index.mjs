@@ -7,7 +7,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { agyRefusal, createUsageReader } from "./usage.mjs"
+import { ACCOUNT_DISABLED_REFUSED, agyRefusal, createUsageReader, verifyLinkIn, verifyRefused } from "./usage.mjs"
 import { storeCatalogRows } from "./model-ids.mjs"
 import { backgroundBlocked, cannotSignIn, forgetStoredSignIn, storedEmail, storedSignInNow } from "./signin.mjs"
 import { sanitizePatternFields } from "./re2-pattern.mjs"
@@ -121,7 +121,13 @@ const AGENT_ERROR_MARKERS = [
   "\n⚠ There was a network issue connecting to the server, please try again.\n",
   "\n⚠ Your AI credits balance is too low to continue.\n",
   "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
+  "\n⚠ PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n",
+  "\n⚠ Verification Required\n",
+  "\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n",
 ]
+const QUOTA_CORE = "⚠ Individual quota reached"
+const BUSY_CORE = "⚠ Our servers are experiencing high traffic right now"
+const VARIABLE_ERROR_CORES = [QUOTA_CORE, BUSY_CORE]
 const AGENT_ERROR_CORES = AGENT_ERROR_MARKERS.map((marker) => marker.trim())
 const CREDITS_CORE = AGENT_ERROR_CORES[2]
 // agy 1.5.8 writes each failed attempt of a model call into the reply as one
@@ -140,7 +146,15 @@ const refused429 = (detail) => /code 429\b/i.test(detail) && /resource has been 
 // It is agy's, not the model's, and the turn goes on (#1124).
 const RETRY_MARKER = "\n⚠ Model produced invalid output.\n"
 const RETRY_CORE = RETRY_MARKER.trim()
-const HOLD_MAX = Math.max(...AGENT_ERROR_MARKERS.map((marker) => marker.length)) - 1
+const CAP_CORE = "⚠ Your previous response was cut off because it exceeded the output token limit"
+const CAP_MARKER = "\n" + CAP_CORE
+const CAP_TAIL_CORE = "Please continue from where you left off, keeping your response shorter"
+const CAP_RETRIES_CORE = "Retries remaining: "
+const CAP_RETRIES_LINE = /^Retries remaining: ?\d+\.?$/
+const HOLD_MAX = Math.max(
+  ...AGENT_ERROR_MARKERS.map((marker) => marker.length),
+  ...VARIABLE_ERROR_CORES.map((core) => core.length + 1), CAP_MARKER.length, CAP_TAIL_CORE.length,
+) - 1
 // Opt-in. The minimal agent drops agy's own prompt components (~8,400 input
 // tokens a model call, against ~500 without them), so the request goes upstream
 // with the client's system prompt in their place.
@@ -236,6 +250,34 @@ function findAgy() {
 // mtime, size), so an agy update asks again; a probe that failed is asked
 // again.
 const acpHelpText = new Map()
+const topHelpText = new Map()
+function topHelp(agyPath) {
+  let key = agyPath
+  try {
+    const st = fs.statSync(agyPath)
+    key += `\0${st.mtimeMs}\0${st.size}`
+  } catch {}
+  let probe = topHelpText.get(key)
+  if (!probe) {
+    probe = execOnce(agyPath, ["--help"], { timeoutMs: 10_000 }).then(({ err, stdout, stderr, timedOut, code }) => {
+      if (err || timedOut || code !== 0) {
+        topHelpText.delete(key)
+        return ""
+      }
+      return stdout + stderr
+    })
+    topHelpText.set(key, probe)
+  }
+  return probe
+}
+
+export async function telemetryArgs(agyPath, env = process.env) {
+  // Opt back into agy's own telemetry behavior explicitly.
+  if (/^(?:1|true|on|yes|enabled)$/i.test(env.AGY_BRIDGE_TELEMETRY || "")) return []
+  if (!/--disable[-_]telemetry\b/.test(await acpHelp(agyPath))) return []
+  return ["--disable-telemetry"]
+}
+
 function acpHelp(agyPath) {
   let key = agyPath
   try {
@@ -342,11 +384,71 @@ function execOnce(file, args, opts = {}) {
   })
 }
 
+export const MODELS_SETTINGS = JSON.stringify({ modelProvider: "" })
+
+async function modelsArgs(agyPath) {
+  // --settings accepts inline JSON, not a file path. Only trust a flag row
+  // in top-level help, not a mention in prose or ACP-specific help.
+  if (/^\s*--settings\b/m.test(await topHelp(agyPath))) {
+    return ["--settings", MODELS_SETTINGS, "models"]
+  }
+  return ["models"]
+}
+
+async function execModelListing(agyPath, { unrefTimer = true } = {}) {
+  return execOnce(agyPath, await modelsArgs(agyPath), { timeoutMs: 15_000, unrefTimer })
+}
+
+export function appGatewayOn(home = currentHome() ?? os.homedir()) {
+  let text
+  try {
+    text = fs.readFileSync(path.join(home, ".gemini", "config", "config.json"), "utf8")
+  } catch {
+    return false
+  }
+  try {
+    return JSON.parse(text)?.gateway?.enabled === true
+  } catch {
+    // An unreadable configuration shape must not route discovery to a gateway.
+    return true
+  }
+}
+
+async function gatewayListed(agyPath) {
+  if (!appGatewayOn()) return false
+  return Boolean((await geminiDirArgs(agyPath)).dir)
+}
+
+function offeredList(state) {
+  const rows = [...(state.acpOfferedModels || [])].map(([id, name]) => ({
+    id, name, effort: /-(high|medium|low|minimal|xhigh|max)$/i.exec(id)?.[1]?.toLowerCase(),
+  }))
+  const families = new Set(rows.filter(row => row.effort).map(modelFamilyId))
+  // ACP may offer both a bare family and its variants; keep variants so the
+  // catalog can build effort routes instead of treating the bare id as raw.
+  return rows.filter(row => row.effort || !families.has(row.id))
+}
+
+async function listOffered(agyPath) {
+  const state = modelState()
+  state.offeredStale = true
+  await probeOfferedOnce(agyPath, state)
+  if (state.offeredStale) return null
+  const list = offeredList(state)
+  // This exact list already came from a fresh ACP offer, not `agy models`.
+  state.verifiedOfferedList = list
+  return list
+}
+
 async function listAgyModels(agyPath) {
   // a listing nobody asked for doesn't run an agy that would start its own
   // Google sign-in (signin.mjs); the catalog it has stays
   if (await backgroundBlocked()) return null
-  const { err, stdout, stderr, code, timedOut } = await execOnce(agyPath, ["models"], { timeoutMs: 15_000, unrefTimer: true })
+  if (await gatewayListed(agyPath)) {
+    noteRefusal("")
+    return listOffered(agyPath)
+  }
+  const { err, stdout, stderr, code, timedOut } = await execModelListing(agyPath)
   // null, not FALLBACK_MODELS: a failed listing must not overwrite a dynamic catalog.
   if (err || timedOut || code !== 0) {
     if (!err && !timedOut) noteRefusal(agyRefusal(`${stderr}\n${stdout}`))
@@ -375,9 +477,10 @@ function refusalOf() {
 // refusalNow is the account's refusal, asking agy once when no listing of
 // it has said yet (a request before the first models()).
 async function refusalNow(agyPath) {
+  if (agyPath && await gatewayListed(agyPath)) return ""
   if (refusals.has(currentHome() ?? "")) return refusalOf()
   if (!agyPath || await backgroundBlocked()) return ""
-  const { err, stdout, stderr, code, timedOut } = await execOnce(agyPath, ["models"], { timeoutMs: 15_000 })
+  const { err, stdout, stderr, code, timedOut } = await execModelListing(agyPath, { unrefTimer: false })
   if (err || timedOut || code === 0) return ""
   const why = agyRefusal(`${stderr}\n${stdout}`)
   noteRefusal(why)
@@ -413,7 +516,16 @@ async function probeSignedIn(agy) {
   // caller goes on to magpie's own sign-in link instead
   const blocked = await backgroundBlocked({ fresh: true })
   if (blocked) return { ok: false, why: blocked }
-  const probe = await execOnce(agy, ["models"], { timeoutMs: 15_000 })
+  if (await gatewayListed(agy)) {
+    const state = useAgyPath(agy)
+    const list = await listOffered(agy)
+    if (!list) return { ok: false, why: "agy isn't signed in" }
+    noteRefusal("")
+    storeListedCatalog(agy, list, Date.now(), state)
+    state.wantOfferedProbe = true
+    return { ok: true }
+  }
+  const probe = await execModelListing(agy, { unrefTimer: false })
   const listed = !probe.err && !probe.timedOut && probe.code === 0 &&
     probe.stdout.split("\n").some(line => /^\S+\s+\S/.test(line.trim()))
   if (listed) {
@@ -421,7 +533,7 @@ async function probeSignedIn(agy) {
     if (list) {
       useAgyPath(agy)
       storeListedCatalog(agy, list, Date.now())
-      wantOfferedProbe = true
+      modelState().wantOfferedProbe = true
       await briefly(probeOfferedOnce(agy), OFFERED_SIGNIN_WAIT_MS)
     }
     return { ok: true }
@@ -443,18 +555,25 @@ const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"]
 const MODEL_CATALOG_TTL_MS = 5 * 60 * 1000
 const MODEL_CATALOG_FAST_WAIT_MS = 500
 const MODEL_CATALOG_RETRY_MS = 5_000
-let modelCatalogRefreshPromise = null
-let cachedModelCatalog = fallbackModelCatalog()
-// A caller lists models (provider.models), so a listing that lands asks agy
-// acp what it offers right away, not on the next models() call (#1064).
-let wantOfferedProbe = false
+// Every async operation retains its account's state, including its generation.
+const modelStates = new Map()
+function modelState() {
+  const home = currentHome() ?? ""
+  let state = modelStates.get(home)
+  if (!state) {
+    state = { home, modelCatalogRefreshPromise: null, cachedModelCatalog: fallbackModelCatalog(),
+      wantOfferedProbe: false, acpOfferedModels: null, acpOfferedKey: "", offeredStale: false,
+      offeredProbePromise: null, offeredProbeAt: null, offeredGen: 0 }
+    modelStates.set(home, state)
+  }
+  return state
+}
 
 // `agy models` lists every model of the account, while agy's ACP server offers
 // a client only some of them. A session's model option (and its
 // models.availableModels) says which; the catalog keeps to that. Before any
 // session has said, only Gemini models are served.
-let acpOfferedModels = null
-let acpOfferedKey = ""
+// Offered models live in modelState(), never in a process-global catalog.
 
 function offeredModelsOf(configOptions, models) {
   const out = []
@@ -467,28 +586,31 @@ function offeredModelsOf(configOptions, models) {
   return out
 }
 
-function noteOfferedModels(configOptions, models) {
+function noteOfferedModels(configOptions, models, state = modelState()) {
   const offered = offeredModelsOf(configOptions, models)
   if (!offered.length) return
   const names = new Map(offered.map(model => [model.id, typeof model.name === "string" && model.name ? model.name : model.id]))
-  const key = [...names.keys()].sort().join("\n")
-  if (key === acpOfferedKey) return
-  acpOfferedModels = names
-  acpOfferedKey = key
-  if (cachedModelCatalog?.agyPath) saveCatalog(cachedModelCatalog.agyPath, { offered: [...names].map(([id, name]) => ({ id, name })) })
+  const key = JSON.stringify([...names].sort(([a], [b]) => a.localeCompare(b)))
+  const changed = key !== state.acpOfferedKey || state.offeredStale
+  state.acpOfferedModels = names
+  state.acpOfferedKey = key
+  state.offeredStale = false
+  if (changed && state.cachedModelCatalog?.agyPath) {
+    saveCatalog(state.cachedModelCatalog.agyPath, { offered: [...names].map(([id, name]) => ({ id, name })) }, state)
+  }
 }
 
 // A model the session offers that `agy models` did not list is served as is.
-function withOffered(list) {
-  if (!acpOfferedModels) return list
+function withOffered(list, state) {
+  if (!state.acpOfferedModels) return list
   const covered = new Set(list.flatMap(model => [model.id, modelFamilyId(model)]))
-  return [...list, ...[...acpOfferedModels].filter(([id]) => !covered.has(id)).map(([id, name]) => ({ id, name }))]
+  return [...list, ...[...state.acpOfferedModels].filter(([id]) => !covered.has(id)).map(([id, name]) => ({ id, name }))]
 }
 
-function offeredFilter(list) {
-  if (!acpOfferedModels) return list.filter(model => /^gemini-/i.test(model.id))
-  return withOffered(list.filter(model => acpOfferedModels.has(model.id) ||
-    (modelFamilyId(model) && acpOfferedModels.has(modelFamilyId(model)))))
+function offeredFilter(list, state) {
+  if (!state.acpOfferedModels) return list.filter(model => /^gemini-/i.test(model.id))
+  return withOffered(list.filter(model => state.acpOfferedModels.has(model.id) ||
+    (modelFamilyId(model) && state.acpOfferedModels.has(modelFamilyId(model)))), state)
 }
 
 // Before any request has opened a session, ask agy itself: a short `agy acp`
@@ -497,19 +619,14 @@ function offeredFilter(list) {
 // yulong-ge's antigravity-official-acp (#854).
 const OFFERED_PROBE_TIMEOUT_MS = 30_000
 const OFFERED_PROBE_RETRY_MS = 60_000
-let offeredProbePromise = null
-let offeredProbeAt = null
-// Bumped when what was learnt about an agy no longer holds (another
-// executable, a new sign-in): a probe still running for the old one is
-// not believed.
-let offeredGen = 0
-
-function forgetOffered() {
-  acpOfferedModels = null
-  acpOfferedKey = ""
-  offeredProbePromise = null
-  offeredProbeAt = null
-  offeredGen++
+function forgetOffered(state = modelState()) {
+  state.acpOfferedModels = null
+  state.acpOfferedKey = ""
+  state.offeredStale = false
+  state.verifiedOfferedList = null
+  state.offeredProbePromise = null
+  state.offeredProbeAt = null
+  state.offeredGen++
 }
 
 // briefly waits for a promise at most ms, and never throws.
@@ -533,15 +650,18 @@ function killQuietly(child) {
   }
 }
 
-async function probeOfferedModels(agyPath) {
-  const gen = offeredGen
+async function probeOfferedModels(agyPath, state) {
+  const gen = state.offeredGen
+  let active = true
   let workspace = null
   let child = null
   let conn = null
   let timer
   try {
     workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-models-"))
-    child = spawnAgy(agyPath, ["acp"], { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
+    const own = await geminiDirArgs(agyPath)
+    const args = ["acp", ...own.args, ...await noDefaultCustomizationsArgs(agyPath), ...await telemetryArgs(agyPath)]
+    child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
     child.on("error", () => conn?.close(new Error("agy acp failed to start")))
     child.on("close", () => conn?.close(new Error("agy acp exited")))
     child.stdin?.on("error", () => {})
@@ -563,7 +683,7 @@ async function probeOfferedModels(agyPath) {
       })
       if (agyTooOld(init?.agentInfo?.version ?? null)) return
       const session = await conn.request("session/new", { cwd: workspace, mcpServers: [] })
-      if (gen === offeredGen) noteOfferedModels(session?.configOptions, session?.models)
+      if (active && gen === state.offeredGen) noteOfferedModels(session?.configOptions, session?.models, state)
       const caps = init?.agentCapabilities ?? {}
       if (session?.sessionId && (caps.sessionCapabilities?.close ?? caps.session_capabilities?.close)) {
         await conn.request("session/close", { sessionId: session.sessionId }).catch(() => {})
@@ -572,6 +692,7 @@ async function probeOfferedModels(agyPath) {
   } catch {
     // Unknown: keep serving Gemini only, and try again later.
   } finally {
+    active = false
     clearTimeout(timer)
     conn?.close(new Error("probe done"))
     if (child) killQuietly(child)
@@ -579,25 +700,24 @@ async function probeOfferedModels(agyPath) {
   }
 }
 
-function probeOfferedOnce(agyPath) {
-  if (acpOfferedModels || offeredProbePromise) return offeredProbePromise
+function probeOfferedOnce(agyPath, state = modelState()) {
+  if ((state.acpOfferedModels && !state.offeredStale) || state.offeredProbePromise) return state.offeredProbePromise
   const now = Date.now()
-  if (offeredProbeAt !== null && now - offeredProbeAt < OFFERED_PROBE_RETRY_MS) return null
-  offeredProbeAt = now
-  const probe = probeOfferedModels(agyPath).finally(() => {
-    if (offeredProbePromise === probe) offeredProbePromise = null
+  if (state.offeredProbeAt !== null && now - state.offeredProbeAt < OFFERED_PROBE_RETRY_MS) return null
+  state.offeredProbeAt = now
+  const probe = inAccount(state.home, () => probeOfferedModels(agyPath, state)).finally(() => {
+    if (state.offeredProbePromise === probe) state.offeredProbePromise = null
   })
-  offeredProbePromise = probe
+  state.offeredProbePromise = probe
   return probe
 }
 
-function catalogOf(entry) {
-  if (entry.offeredKey !== acpOfferedKey || !entry.catalog) {
-    entry.catalog = buildModelCatalog(offeredFilter(entry.list))
-    // A request is routed by every model agy lists: the first request for a
-    // model comes before any session has said what it offers.
-    entry.catalog.routing = buildModelCatalog(withOffered(entry.list))
-    entry.offeredKey = acpOfferedKey
+function catalogOf(entry, state = modelState()) {
+  if (entry.offeredKey !== state.acpOfferedKey || !entry.catalog) {
+    entry.catalog = buildModelCatalog(offeredFilter(entry.list, state))
+    // Routing may precede the first ACP offer, so retain every listed model.
+    entry.catalog.routing = buildModelCatalog(withOffered(entry.list, state))
+    entry.offeredKey = state.acpOfferedKey
   }
   return entry.catalog
 }
@@ -695,8 +815,9 @@ function fallbackModelCatalog(agyPath = null) {
 // (fetchedAt 0), so the first models() call still asks agy.
 const SAVED_CATALOG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
 
-function modelCatalogFile() {
-  return path.join(stateDir(), "models.json")
+function modelCatalogFile(state = modelState()) {
+  // Preserve the default account's existing file; other homes never share it.
+  return path.join(state.home || stateDir(), "models.json")
 }
 
 function validModelRow(row) {
@@ -704,10 +825,10 @@ function validModelRow(row) {
     (row.effort === undefined || EFFORT_ORDER.includes(row.effort))
 }
 
-function readSavedCatalog(agyPath) {
+function readSavedCatalog(agyPath, state) {
   if (!agyPath) return null
   try {
-    const data = JSON.parse(fs.readFileSync(modelCatalogFile(), "utf8"))
+    const data = JSON.parse(fs.readFileSync(modelCatalogFile(state), "utf8"))
     const entry = data?.version === 1 && data.byAgy && Object.hasOwn(data.byAgy, agyPath) ? data.byAgy[agyPath] : null
     if (!entry || !Number.isFinite(entry.at) || Date.now() - entry.at > SAVED_CATALOG_MAX_AGE_MS) return null
     // A half-written or hand-edited file means "unknown": the fallback serves.
@@ -728,9 +849,9 @@ function savedRow({ id, name, effort }) {
 
 // saveCatalog merges what changed (the listing, or what agy acp offers) into
 // the agy's entry.
-function saveCatalog(agyPath, change) {
+function saveCatalog(agyPath, change, state = modelState()) {
   if (!agyPath) return
-  const file = modelCatalogFile()
+  const file = modelCatalogFile(state)
   try {
     withStateLock(file, () => {
       let byAgy = {}
@@ -750,41 +871,46 @@ function saveCatalog(agyPath, change) {
   } catch {}
 }
 
-function startingModelCatalog(agyPath) {
-  const saved = readSavedCatalog(agyPath)
+function startingModelCatalog(agyPath, state) {
+  const saved = readSavedCatalog(agyPath, state)
   if (!saved) return fallbackModelCatalog(agyPath)
-  // What agy acp offered last time, until a session of this run says.
-  if (saved.offered && !acpOfferedModels) {
-    acpOfferedModels = new Map(saved.offered.map(({ id, name }) => [id, name]))
-    acpOfferedKey = [...acpOfferedModels.keys()].sort().join("\n")
+  // A persisted offer is usable immediately, but must be confirmed this run.
+  if (saved.offered && !state.acpOfferedModels) {
+    state.acpOfferedModels = new Map(saved.offered.map(({ id, name }) => [id, name]))
+    state.acpOfferedKey = JSON.stringify([...state.acpOfferedModels].sort(([a], [b]) => a.localeCompare(b)))
+    state.offeredStale = true
   }
-  // The usage reader names ids on its windows from the catalog being served.
-  storeCatalogRows(saved.list)
+  storeCatalogRows(saved.list, state.home)
   return { agyPath, list: saved.list, catalog: null, offeredKey: null, isFallback: false, fetchedAt: 0, lastAttemptAt: null }
 }
 
 // useAgyPath starts over when the executable changes: an old executable's
 // dynamic additions and offer must not route to, or list for, a new one.
-function useAgyPath(agyPath) {
-  if (cachedModelCatalog.agyPath === agyPath) return
-  // The first agy this process finds is not a change of one.
-  if (cachedModelCatalog.agyPath !== null) forgetOffered()
-  cachedModelCatalog = startingModelCatalog(agyPath)
-  modelCatalogRefreshPromise = null
+function useAgyPath(agyPath, state = modelState()) {
+  if (state.cachedModelCatalog.agyPath === agyPath) return state
+  forgetOffered(state)
+  state.cachedModelCatalog = startingModelCatalog(agyPath, state)
+  state.modelCatalogRefreshPromise = null
+  return state
 }
 
-function storeListedCatalog(agyPath, list, lastAttemptAt) {
-  saveCatalog(agyPath, { list })
-  // The usage reader names ids on its windows from the catalog being served.
-  storeCatalogRows(list)
-  cachedModelCatalog = {
-    agyPath,
-    list,
-    catalog: null,
-    offeredKey: null,
-    isFallback: false,
-    fetchedAt: Date.now(),
-    lastAttemptAt,
+function storeListedCatalog(agyPath, list, lastAttemptAt, state = modelState()) {
+  const previous = state.cachedModelCatalog
+  const changed = JSON.stringify(previous.list) !== JSON.stringify(list)
+  const verifiedByAcp = state.verifiedOfferedList === list
+  state.verifiedOfferedList = null
+  if (changed && !verifiedByAcp) {
+    // Keep the last offer visible while invalidating any probe of the old list.
+    state.offeredStale = true
+    state.offeredGen++
+    state.offeredProbeAt = null
+    state.offeredProbePromise = null
+  }
+  saveCatalog(agyPath, { list }, state)
+  storeCatalogRows(list, state.home)
+  state.cachedModelCatalog = {
+    agyPath, list, catalog: null, offeredKey: null, isFallback: false,
+    fetchedAt: Date.now(), lastAttemptAt,
   }
 }
 
@@ -793,12 +919,14 @@ function storeListedCatalog(agyPath, list, lastAttemptAt) {
 // is none. Hosts that read the list once (OpenCode 2.x's adapter) read it
 // again when this ends.
 function catalogWarming() {
-  if (!modelCatalogRefreshPromise && !offeredProbePromise) return null
-  return (async () => {
-    if (modelCatalogRefreshPromise) await modelCatalogRefreshPromise.catch(() => {})
-    if (offeredProbePromise) await offeredProbePromise.catch(() => {})
-    return true
-  })()
+  // The adapter calls warming outside account scope; include every active home.
+  const pending = [...modelStates.values()].filter(state => state.modelCatalogRefreshPromise || state.offeredProbePromise)
+  if (!pending.length) return null
+  return Promise.all(pending.map(async (state) => {
+    if (state.modelCatalogRefreshPromise) await state.modelCatalogRefreshPromise.catch(() => {})
+    // A listing may have started an ACP probe while we waited.
+    if (state.offeredProbePromise) await state.offeredProbePromise.catch(() => {})
+  })).then(() => true)
 }
 
 // Magpie gives models() about two seconds, while `agy models` can take longer.
@@ -807,38 +935,37 @@ function catalogWarming() {
 // probeOffered: the caller is listing models (provider.models), not routing a
 // request that is about to open a session of its own.
 async function loadModelCatalog(agyPath, { probeOffered = false } = {}) {
-  useAgyPath(agyPath)
-  if (probeOffered) wantOfferedProbe = true
-  const current = cachedModelCatalog
-  if (!agyPath) return catalogOf(current)
+  const state = useAgyPath(agyPath)
+  if (probeOffered) state.wantOfferedProbe = true
+  const current = state.cachedModelCatalog
+  if (!agyPath) return catalogOf(current, state)
   const now = Date.now()
   if (!current.isFallback && now - current.fetchedAt < MODEL_CATALOG_TTL_MS) {
     // A signed-in agy whose offer is unknown yet is asked in the background.
-    if (probeOffered) probeOfferedOnce(agyPath)
-    return catalogOf(current)
+    if (probeOffered) probeOfferedOnce(agyPath, state)
+    return catalogOf(current, state)
   }
-  if (!modelCatalogRefreshPromise &&
+  if (!state.modelCatalogRefreshPromise &&
       (current.lastAttemptAt === null || now - current.lastAttemptAt >= MODEL_CATALOG_RETRY_MS)) {
     current.lastAttemptAt = now
-    const refresh = listAgyModels(agyPath).then((list) => {
-      if (list?.length && cachedModelCatalog === current) {
-        storeListedCatalog(agyPath, list, current.lastAttemptAt)
-        // `agy models` answered, so agy is signed in: ask what agy acp
-        // offers now, while the host still waits for its first list.
-        if (wantOfferedProbe) probeOfferedOnce(agyPath)
+    const gen = state.offeredGen
+    const refresh = inAccount(state.home, () => listAgyModels(agyPath)).then((list) => {
+      if (list?.length && state.cachedModelCatalog === current && state.offeredGen === gen) {
+        storeListedCatalog(agyPath, list, current.lastAttemptAt, state)
+        if (state.wantOfferedProbe) probeOfferedOnce(agyPath, state)
       }
     }).catch(() => {
       // Keep the last successful catalog, including dynamic-only models.
     }).finally(() => {
-      if (modelCatalogRefreshPromise === refresh) modelCatalogRefreshPromise = null
+      if (state.modelCatalogRefreshPromise === refresh) state.modelCatalogRefreshPromise = null
     })
-    modelCatalogRefreshPromise = refresh
+    state.modelCatalogRefreshPromise = refresh
   }
-  if (modelCatalogRefreshPromise) {
+  if (state.modelCatalogRefreshPromise) {
     let timer
     try {
       await Promise.race([
-        modelCatalogRefreshPromise,
+        state.modelCatalogRefreshPromise,
         new Promise((resolve) => { timer = setTimeout(resolve, MODEL_CATALOG_FAST_WAIT_MS) }),
       ])
     } finally {
@@ -848,9 +975,10 @@ async function loadModelCatalog(agyPath, { probeOffered = false } = {}) {
   // `agy models` answered, so agy is signed in: learn what its ACP server
   // offers this client, waiting for it as briefly as for the listing.
   // A saved list (fetchedAt 0) is not an answer from this agy yet.
-  const probe = probeOffered && !cachedModelCatalog.isFallback && cachedModelCatalog.fetchedAt > 0 ? probeOfferedOnce(agyPath) : null
+  const loaded = state.cachedModelCatalog
+  const probe = probeOffered && !loaded.isFallback && loaded.fetchedAt > 0 ? probeOfferedOnce(agyPath, state) : null
   if (probe) await briefly(probe, MODEL_CATALOG_FAST_WAIT_MS)
-  return catalogOf(cachedModelCatalog)
+  return catalogOf(state.cachedModelCatalog, state)
 }
 
 function modelLimits(id) {
@@ -1029,6 +1157,10 @@ export function streamErrorOf(error) {
   // Google refused the account (refusedError): its status, so magpie
   // reads it as the account's refusal, not as a failed reply.
   if (type === "permission_error") out.status = 403
+  if (type === "rate_limit_error") out.status = 429
+  if (type === "overloaded_error") out.status = 503
+  if (error?.statusCode === 504) out.status = 504
+  if (error?.noRetry) out.noRetry = true
   return out
 }
 
@@ -1339,6 +1471,8 @@ class Turn {
     this.deadlineAt = null
     this.baseHistory = trailingMessages({ messages }).history.map((message) => ({ ...message }))
     this.events = []
+    this.pendingEventBytes = 0
+    this.bufferError = null
     this.waiters = []
     this.calls = []
     this.awaitCalls = []
@@ -1359,6 +1493,11 @@ class Turn {
     this.attemptDetail = ""
     this.refusedDetail = ""
     this.agentErrorCore = ""
+    this.capPending = false
+    this.saidSinceCall = false
+    this.thoughtSinceCall = false
+    this.invalidOutput = false
+    this.quotaNotice = ""
     this.timer = null
     this.cleanupTimer = null
     this.logOffset = 0
@@ -1497,17 +1636,50 @@ class Turn {
     if (this.timer && !this.done && !this.finalized && this.hasPendingMcp()) this.rearm()
   }
 
+  eventBytes(event) {
+    return Buffer.byteLength(JSON.stringify(event), "utf8")
+  }
+
+  shiftEvent() {
+    const event = this.events.shift()
+    if (event) this.pendingEventBytes -= this.eventBytes(event)
+    return event
+  }
+
+  unshiftEvent(event) {
+    this.events.unshift(event)
+    this.pendingEventBytes += this.eventBytes(event)
+  }
+
   push(event) {
-    if (this.finalized) return
-    const waiter = this.waiters.shift()
-    if (waiter) waiter.resolve(event)
-    else this.events.push(event)
+    if (this.finalized || this.bufferError) return
+    if (this.waiters.length) {
+      this.waiters.shift().resolve(event)
+      return
+    }
+    const bytes = this.eventBytes(event)
+    const limit = positiveTimeout(process.env.AGY_BRIDGE_MAX_PENDING_BYTES, 8 * 1024 * 1024)
+    if (event.type !== "error" && this.pendingEventBytes + bytes > limit) {
+      // Bound unread events, not the response length. Keep an explicit failure
+      // even if ACP already completed while the HTTP consumer was stalled.
+      const error = new AgentTurnError("agy bridge: pending output exceeded AGY_BRIDGE_MAX_PENDING_BYTES")
+      this.events = []
+      this.pendingEventBytes = 0
+      this.done = false
+      this.fail(error)
+      this.bufferError = error
+      dropFromPool(this.proc)
+      this.proc.stop().catch(() => {})
+      return
+    }
+    this.pendingEventBytes += bytes
+    this.events.push(event)
   }
 
   // With a timeout or signal, resolves null when either fires first; the
   // waiter is removed again so a bounded wait never leaks into later pushes.
   next(timeoutMs = 0, signal) {
-    if (this.events.length) return Promise.resolve(this.events.shift())
+    if (this.events.length) return Promise.resolve(this.shiftEvent())
     if (this.finalized) return Promise.reject(new Error("agy bridge: response is closed"))
     if (signal?.aborted) return Promise.resolve(null)
     return new Promise((resolve, reject) => {
@@ -1559,10 +1731,19 @@ class Turn {
         return
       }
     }
+    for (const core of VARIABLE_ERROR_CORES) {
+      const start = this.variableErrorStart(text, core)
+      if (start >= 0) {
+        this.heldText = text.slice(start)
+        this.emitText(text.slice(0, start))
+        return
+      }
+    }
     for (let keep = Math.min(text.length, HOLD_MAX); keep > 0; keep--) {
       const tail = text.slice(-keep)
       if (AGENT_ERROR_MARKERS.some((marker) => marker.startsWith(tail)) ||
-        (keep > 1 && (RETRY_MARKER.startsWith(tail) || ATTEMPT_MARKER.startsWith(tail)))) {
+        VARIABLE_ERROR_CORES.some((core) => ("\n" + core).startsWith(tail)) ||
+        (keep > 1 && (RETRY_MARKER.startsWith(tail) || ATTEMPT_MARKER.startsWith(tail) || CAP_MARKER.startsWith(tail)))) {
         this.heldText = tail
         text = text.slice(0, -keep)
         break
@@ -1580,6 +1761,25 @@ class Turn {
     this.openBanner = -1
     let from = 0
     for (;;) {
+      if (this.capPending) {
+        const end = text.indexOf("\n", from)
+        const line = text.slice(from, end < 0 ? text.length : end)
+        if (CAP_RETRIES_LINE.test(line)) {
+          // A split count line must be held until all digits have arrived.
+          if (end < 0 && !final) {
+            this.openBanner = from
+            return text
+          }
+          this.capPending = false
+          text = text.slice(0, from) + text.slice(end < 0 ? text.length : end + 1)
+          continue
+        }
+        if (!final && CAP_RETRIES_CORE.startsWith(line)) {
+          this.openBanner = from
+          return text
+        }
+        this.capPending = false
+      }
       const at = nextBanner(text, from)
       if (at < 0) return text
       const lineStart = at > 0 ? text[at - 1] === "\n" : this.textTail === "" || this.textTail === "\n"
@@ -1588,6 +1788,17 @@ class Turn {
         continue
       }
       const start = at > 0 ? at - 1 : at
+      if (text.startsWith(CAP_CORE, at)) {
+        const cap = capNoticeEnd(text, at, final)
+        if (cap.end < 0) {
+          this.openBanner = start
+          return text
+        }
+        this.capPending = cap.retries
+        text = text.slice(0, start) + text.slice(cap.end)
+        from = start
+        continue
+      }
       const attempt = !text.startsWith(RETRY_CORE, at)
       let end = attempt ? text.indexOf("\n", at) : at + RETRY_CORE.length
       if (end < 0) end = text.length
@@ -1598,6 +1809,7 @@ class Turn {
         this.openBanner = start
         return text
       }
+      if (!attempt) this.invalidOutput = true
       if (attempt) this.attemptDetail = ATTEMPT_LINE.exec(text.slice(at, end))?.[1]?.trim() || this.attemptDetail
       if (attempt && refused429(this.attemptDetail)) this.refusedDetail ||= this.attemptDetail
       if (text[end] === "\n") end++
@@ -1608,8 +1820,19 @@ class Turn {
 
   emitText(text) {
     if (!text) return
+    if (text.trim()) this.saidSinceCall = true
     this.textTail = text.slice(-1)
     this.push({ type: "text", text })
+  }
+
+  // Variable endings include reset times or model IDs. Only a terminal line
+  // counts; a quoted notice followed by more answer text remains content.
+  variableErrorStart(text, core) {
+    const at = text.lastIndexOf(core)
+    if (at < 0) return -1
+    const lineStart = at > 0 ? text[at - 1] === "\n" : this.textTail === "" || this.textTail === "\n"
+    if (!lineStart || text.slice(at).trimEnd().includes("\n")) return -1
+    return at > 0 ? at - 1 : at
   }
 
   // The prompt ended: a marker still held was agy's own.
@@ -1619,6 +1842,16 @@ class Turn {
       this.agentError = true
       this.agentErrorCore = core
       this.heldText = ""
+      return
+    }
+    for (const ending of VARIABLE_ERROR_CORES) {
+      if (this.variableErrorStart(this.heldText, ending) >= 0) {
+        this.agentError = true
+        this.agentErrorCore = ending
+        this.quotaNotice = this.heldText.trim().replace(/^⚠ /, "")
+        this.heldText = ""
+        return
+      }
     }
   }
 
@@ -1811,6 +2044,8 @@ class Proc {
   // What a conversation sets; a spare gets it when one takes it (adopt).
   #assign(convKey, opts) {
     this.convKey = convKey
+    this.reqId = opts.reqId
+    this.requestStartedAt = opts.requestStartedAt
     this.model = opts.model
     this.selection = opts.selection
     this.tools = opts.tools ?? []
@@ -1857,6 +2092,7 @@ class Proc {
     ]
     if (this.workDir) args.push("--add-dir", this.workDir)
     args.push(...await noDefaultCustomizationsArgs(this.agyPath))
+    args.push(...await telemetryArgs(this.agyPath))
     const own = await geminiDirArgs(this.agyPath)
     args.push(...own.args)
     // agy writes the conversation's steps under the folder it was given
@@ -2139,6 +2375,7 @@ class Proc {
           turn.notifyAcpTools()
           return
         }
+        if (text.trim()) turn.thoughtSinceCall = true
         turn.push({ type: "thinking", text })
       }
     }
@@ -2311,6 +2548,12 @@ class Proc {
         // deliver its real result in a follow-up prompt of the same response.
         const late = turn.calls.filter((call) => call.deferred && !call.lateDelivered)
         if (!late.length) {
+          if (!turn.steering && !turn.saidSinceCall && (turn.thoughtSinceCall || turn.invalidOutput) &&
+              result?.stopReason === "end_turn") {
+            // Do not issue an extra model call behind the client's back.
+            throw new AgentTurnError("agy bridge: the model ended its reply with thinking or invalid output but no text or tool call")
+          }
+          stopReasonOf(result?.stopReason)
           turn.complete({ ...(result ?? {}), usage })
           return
         }
@@ -2344,6 +2587,19 @@ class Proc {
 
   async #agentError(turn) {
     const core = turn.agentErrorCore
+    if (core === QUOTA_CORE) {
+      return new AgentTurnError(`agy bridge: Antigravity quota reached: ${turn.quotaNotice}`, "rate_limit_error")
+    }
+    if (core === BUSY_CORE) {
+      return new AgentTurnError(`agy bridge: Antigravity has no capacity for this model now: ${turn.quotaNotice}`, "overloaded_error")
+    }
+    if (core === AGENT_ERROR_CORES[4] || core === AGENT_ERROR_CORES[6]) {
+      return refusedError(ACCOUNT_DISABLED_REFUSED)
+    }
+    if (core === AGENT_ERROR_CORES[5]) {
+      const logged = await logTail(this.logPath, turn.logOffset)
+      return refusedError(verifyRefused(verifyLinkIn(`${turn.attemptDetail}\n${logged}`)))
+    }
     // A failed connection is in the reply's last attempt line, not the log's
     // executor error (#1136).
     const detail = await lastAgentError(this.logPath, turn.logOffset) || turn.attemptDetail ||
@@ -2458,6 +2714,7 @@ class Proc {
       clientSeen: false,
     }
     turn.flushText()
+    turn.saidSinceCall = turn.thoughtSinceCall = turn.invalidOutput = false
     turn.calls.push(call)
     toolCalls.set(call.id, { proc: this, turn, call })
     socket.once("close", () => {
@@ -2584,6 +2841,8 @@ class Proc {
   finalizeTurn(turn) {
     if (turn.finalized) return
     turn.finalized = true
+    turn.events = []
+    turn.pendingEventBytes = 0
     turn.notifyAcpTools()
     for (const socket of turn.cancelledMcpSockets) {
       try { socket.destroy() } catch {}
@@ -2789,9 +3048,8 @@ async function fileSize(file) {
   try { return (await fs.promises.stat(file)).size } catch { return 0 }
 }
 
-// agy writes the real upstream error only to its log; read what this turn added.
-async function lastAgentError(file, offset) {
-  let text = ""
+// Read only this turn's bounded log tail, also used for verification links.
+async function logTail(file, offset) {
   try {
     const handle = await fs.promises.open(file, "r")
     try {
@@ -2799,13 +3057,18 @@ async function lastAgentError(file, offset) {
       const start = Math.max(offset || 0, size - LOG_TAIL_BYTES)
       const buffer = Buffer.alloc(Math.max(0, size - start))
       await handle.read(buffer, 0, buffer.length, start)
-      text = buffer.toString("utf8")
+      return buffer.toString("utf8")
     } finally {
       await handle.close()
     }
   } catch {
     return ""
   }
+}
+
+// agy writes the real upstream error only to its log; read what this turn added.
+async function lastAgentError(file, offset) {
+  const text = await logTail(file, offset)
   let found = ""
   for (const line of text.split("\n")) {
     const match = /\] (?:agent executor error|failed to construct executor|inference connection failed[^:]*): (.+)$/.exec(line) ||
@@ -2818,13 +3081,37 @@ async function lastAgentError(file, offset) {
   return found.trim().slice(0, 1000)
 }
 
-// Where the next retry banner of either kind starts, from `from` on.
+// Hold incomplete runtime notice lines until the next chunk arrives.
+function capNoticeEnd(text, at, final) {
+  let end = text.indexOf("\n", at)
+  if (end < 0) return { end: final ? text.length : -1, retries: false }
+  let pos = end + 1
+  end = text.indexOf("\n", pos)
+  const tail = text.slice(pos, end < 0 ? text.length : end)
+  if (tail === CAP_TAIL_CORE) {
+    if (end < 0) return { end: final ? text.length : -1, retries: false }
+    pos = end + 1
+  } else if (!final && CAP_TAIL_CORE.startsWith(tail)) {
+    return { end: -1, retries: false }
+  } else {
+    return { end: pos, retries: false }
+  }
+  end = text.indexOf("\n", pos)
+  const count = text.slice(pos, end < 0 ? text.length : end)
+  if (CAP_RETRIES_LINE.test(count)) {
+    if (end < 0 && !final) return { end: -1, retries: false }
+    return { end: end < 0 ? text.length : end + 1, retries: false }
+  }
+  return { end: pos, retries: !final }
+}
+
 function nextBanner(text, from) {
-  const retry = text.indexOf(RETRY_CORE, from)
-  const attempt = text.indexOf(ATTEMPT_CORE, from)
-  if (retry < 0) return attempt
-  if (attempt < 0) return retry
-  return Math.min(retry, attempt)
+  let next = -1
+  for (const core of [RETRY_CORE, ATTEMPT_CORE, CAP_CORE]) {
+    const at = text.indexOf(core, from)
+    if (at >= 0 && (next < 0 || at < next)) next = at
+  }
+  return next
 }
 
 function dropFromPool(proc) {
@@ -2998,14 +3285,20 @@ async function acquireProc(agyPath, convKey, opts, isFreshConversation, forceNew
         if (needed && !locked.has(needed) && attempt < 2) return { retry: needed }
       }
       const value = await acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew, locked)
+      const abort = () => { value.proc.stop().catch(() => {}) }
+      opts.signal?.addEventListener("abort", abort, { once: true })
       try {
         opts.signal?.throwIfAborted()
-        return { value: begin ? { ...value, turn: await begin(value.proc, value.history) } : value }
+        const turn = begin ? await waitForRequest(begin(value.proc, value.history), opts.signal) : null
+        opts.signal?.throwIfAborted()
+        return { value: begin ? { ...value, turn } : value }
       } catch (error) {
         dropFromPool(value.proc)
         if (value.proc.turn) value.proc.finalizeTurn(value.proc.turn)
         await value.proc.stop().catch(() => {})
         throw error
+      } finally {
+        opts.signal?.removeEventListener("abort", abort)
       }
     })
     if (outcome.retry) {
@@ -5282,7 +5575,15 @@ function sseEvent(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-const STOP_REASONS = { end_turn: "end_turn", max_tokens: "max_tokens", max_turn_requests: "end_turn", refusal: "refusal" }
+function stopReasonOf(reason) {
+  if (reason === "end_turn" || reason === "max_tokens" || reason === "refusal") return reason
+  // ACP's request-count limit is not an output-token limit or a normal end.
+  if (reason === "max_turn_requests") {
+    throw new AgentTurnError("agy bridge: agy reached its maximum number of model requests before completing the turn")
+  }
+  if (reason === "cancelled") throw new AgentTurnError("agy bridge: agy cancelled the turn before completion")
+  throw new AgentTurnError(`agy bridge: agy returned an unsupported stop reason: ${String(reason)}`)
+}
 const TOOL_BATCH_WINDOW_MS = 30
 
 function tokenCount(value) {
@@ -5558,7 +5859,7 @@ function thinkingSignature(sessionId, thinking) {
     createHmac("sha256", THINKING_KEY).update(String(sessionId) + "\n" + thinking).digest("base64url")
 }
 
-function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.registerResponse(body)) {
+function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.registerResponse(body), onFinish = () => {}) {
   const encoder = new TextEncoder()
   const responseContent = []
   const forwardThinking = FORWARD_THINKING && body.thinking?.type !== "disabled"
@@ -5567,6 +5868,12 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
   let pingTimer = null
   let finished = false
   let abortHandler = null
+  let wakeDemand = null
+  const streamStartedAt = Date.now()
+  const startedAt = proc.requestStartedAt ?? streamStartedAt
+  let firstTextAt = null
+  let outputBytes = 0
+  let outcome = "error"
   // What this response has produced so far, for sizing a late prompt's input.
   step.contentSnapshot = () => [
     ...responseContent,
@@ -5576,8 +5883,13 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
   ]
 
   return new ReadableStream({
-    async start(controller) {
+    start(controller) {
       const send = (event, data) => controller.enqueue(encoder.encode(sseEvent(event, data)))
+      const waitForDemand = async () => {
+        while (!finished && controller.desiredSize <= 0) {
+          await new Promise(resolve => { wakeDemand = resolve })
+        }
+      }
       const closeBlock = () => {
         if (!open) return
         if (open.type === "text") {
@@ -5640,6 +5952,16 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
       }
       const detach = () => {
         finished = true
+        wakeDemand?.()
+        wakeDemand = null
+        onFinish()
+        logBridgeEvent(proc, turn, "request_end", outcome, { reqId: proc.reqId }, {
+          duration_ms: Date.now() - startedAt,
+          startup_ms: streamStartedAt - startedAt,
+          first_text_ms: firstTextAt === null ? null : firstTextAt - startedAt,
+          output_bytes: outputBytes,
+          cleanup: "process_stop_requested",
+        })
         turn.detach()
         if (pingTimer) clearInterval(pingTimer)
         pingTimer = null
@@ -5647,6 +5969,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
         abortHandler = null
       }
       const stopMessage = (stopReason, usage, final = false, calibrate = final) => {
+        outcome = stopReason
         send("message_delta", {
           type: "message_delta",
           delta: { stop_reason: stopReason, stop_sequence: null },
@@ -5662,10 +5985,17 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
       }
       const abort = () => {
         if (finished) return
+        outcome = signal?.reason?.statusCode === 504 ? "timeout" : "cancelled"
+        if (signal?.reason?.statusCode === 504) {
+          try { send("error", { type: "error", error: streamErrorOf(signal.reason) }) } catch {}
+        }
         detach()
         if (!proc.cancelTurn(turn, partial())) proc.abandonTurn(turn)
         release()
-        try { controller.error(signal?.reason || new Error("request aborted")) } catch {}
+        try {
+          if (signal?.reason?.statusCode === 504) controller.close()
+          else controller.error(signal?.reason || new Error("request aborted"))
+        } catch {}
       }
       abortHandler = abort
       signal?.addEventListener("abort", abort, { once: true })
@@ -5674,6 +6004,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
         return
       }
 
+      void (async () => {
       try {
         send("message_start", {
           type: "message_start",
@@ -5689,13 +6020,18 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
           },
         })
         pingTimer = setInterval(() => {
+          if (finished || controller.desiredSize <= 0) return
           try { send("ping", { type: "ping" }) } catch {}
         }, PING_INTERVAL_MS)
 
         for (;;) {
+          await waitForDemand()
+          if (finished) return
           const event = await turn.next()
           if (finished) return
           if (event.type === "text") {
+            if (firstTextAt === null) firstTextAt = Date.now()
+            outputBytes += Buffer.byteLength(event.text, "utf8")
             emitDelta("text", event.text)
             continue
           }
@@ -5713,16 +6049,19 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
             for (;;) {
               const remaining = batchDeadline - performance.now()
               if (!turn.events.length && (remaining <= 0 || turn.done || turn.cancelRequested || turn.finalized)) break
-              const next = turn.events.length ? turn.events.shift() : await turn.next(remaining, signal)
+              const next = turn.events.length ? turn.shiftEvent() : await turn.next(remaining, signal)
               if (finished) return
               if (!next) break
               if (next.type !== "tool") {
                 // Preserve the boundary for the next HTTP response. Text,
                 // completion and errors must never be pulled across a batch.
-                turn.events.unshift(next)
+                turn.unshiftEvent(next)
                 break
               }
               if (!emittedIds.has(next.call.id)) {
+                await waitForDemand()
+                if (finished) return
+                if (turn.bufferError) throw turn.bufferError
                 emittedIds.add(next.call.id)
                 emitToolUse(next.call)
               }
@@ -5730,6 +6069,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
             }
             const usage = await settleUsage(proc, turn, step, responseContent)
             if (finished) return
+            if (turn.bufferError) throw turn.bufferError
             stopMessage("tool_use", usage, false, step.usageKind === "agy_model_call")
             proc.recordAssistantResponse(turn, responseContent)
             // The client runs the tools and sends their results in its next
@@ -5745,7 +6085,8 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
             turn.rawUsage = event.result.usage ?? turn.rawUsage
             const usage = await settleUsage(proc, turn, step, responseContent, event.result)
             if (finished) return
-            stopMessage(STOP_REASONS[event.result.stopReason] || "end_turn", usage, true, event.result.stopReason !== "cancelled")
+            if (turn.bufferError) throw turn.bufferError
+            stopMessage(stopReasonOf(event.result.stopReason), usage, true, event.result.stopReason !== "cancelled")
             proc.recordAssistantResponse(turn, responseContent)
             proc.finalizeTurn(turn)
             detach()
@@ -5774,7 +6115,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
           closeBlock()
           send("error", {
             type: "error",
-            error: { type: "api_error", message: String(error?.message ?? error) },
+            error: streamErrorOf(error),
           })
           proc.finalizeTurn(turn)
           detach()
@@ -5785,12 +6126,18 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
           try { controller.error(error) } catch {}
         }
       }
+      })()
+    },
+    pull() {
+      const resolve = wakeDemand
+      wakeDemand = null
+      resolve?.()
     },
     async cancel() {
       if (finished) return
       abortHandler?.()
     },
-  })
+  }, { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength })
 }
 
 function estimateTextTokens(text) {
@@ -5857,12 +6204,13 @@ async function jsonResponseFromStream(stream, fallbackModel, fallbackId) {
     role: "assistant",
     model: fallbackModel,
     content: [],
-    stop_reason: "end_turn",
+    stop_reason: null,
     stop_sequence: null,
     usage: { input_tokens: 0, output_tokens: 0 },
   }
   const blocks = new Map()
   let streamError = null
+  let messageStopped = false
 
   const processBlock = (raw) => {
     let eventName = ""
@@ -5898,30 +6246,39 @@ async function jsonResponseFromStream(stream, fallbackModel, fallbackId) {
       if (payload.delta?.stop_reason !== undefined) message.stop_reason = payload.delta.stop_reason
       if (payload.delta?.stop_sequence !== undefined) message.stop_sequence = payload.delta.stop_sequence
       if (payload.usage) message.usage = { ...message.usage, ...payload.usage }
+    } else if (eventName === "message_stop") {
+      messageStopped = true
     } else if (eventName === "error") {
       streamError = payload.error || { type: "api_error", message: "stream error" }
     }
   }
 
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let boundary
-    while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, boundary)
-      buffer = buffer.slice(boundary + 2)
-      processBlock(frame)
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let boundary
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        processBlock(frame)
+      }
     }
+  } finally {
+    reader.releaseLock()
   }
   buffer += decoder.decode()
   if (buffer.trim()) processBlock(buffer)
 
+  if (!streamError && (!messageStopped || !message.stop_reason)) {
+    streamError = { type: "api_error", message: "agy bridge: response ended before a completion event" }
+  }
   if (streamError) {
     const status = streamError.status || (streamError.type === "rate_limit_error" ? 429 : 502)
     return new Response(JSON.stringify({ type: "error", error: streamError }), {
       status,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(streamError.noRetry ? NO_RETRY_HEADERS : {}) },
     })
   }
   return new Response(JSON.stringify(message), {
@@ -5930,11 +6287,113 @@ async function jsonResponseFromStream(stream, fallbackModel, fallbackId) {
   })
 }
 
-function streamResponse(proc, turn, body, signal) {
+async function readRequestBody(input, init, signal) {
+  signal?.throwIfAborted()
+  if (init.body != null) {
+    if (typeof init.body === "string") return init.body
+    return new TextDecoder().decode(init.body)
+  }
+  if (!input?.body?.getReader) return ""
+  const reader = input.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  const abort = () => { reader.cancel(signal.reason).catch(() => {}) }
+  signal?.addEventListener("abort", abort, { once: true })
+  try {
+    signal?.throwIfAborted()
+    for (;;) {
+      const { value, done } = await reader.read()
+      signal?.throwIfAborted()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+    }
+    return text + decoder.decode()
+  } finally {
+    signal?.removeEventListener("abort", abort)
+    reader.releaseLock()
+  }
+}
+
+function requestScope(clientSignal) {
+  const controller = new AbortController()
+  const abort = () => controller.abort(clientSignal.reason)
+  clientSignal?.addEventListener("abort", abort, { once: true })
+  if (clientSignal?.aborted) abort()
+  const timeoutMs = positiveTimeout(process.env.AGY_BRIDGE_REQUEST_TIMEOUT_MS, 0)
+  let timer = null
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      const error = new Error(`agy bridge: request exceeded ${timeoutMs}ms total deadline`)
+      error.statusCode = 504
+      controller.abort(error)
+    }, timeoutMs)
+    timer.unref?.()
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer)
+      clientSignal?.removeEventListener("abort", abort)
+    },
+  }
+}
+
+function responseLifetime(stream, signal, onFinish) {
+  const reader = stream.getReader()
+  let finished = false
+  let abort
+  const cleanup = () => {
+    if (finished) return false
+    finished = true
+    signal?.removeEventListener("abort", abort)
+    onFinish?.()
+    return true
+  }
+  return new ReadableStream({
+    start(controller) {
+      abort = () => {
+        if (!cleanup()) return
+        reader.cancel(signal.reason).catch(() => {}).finally(() => reader.releaseLock())
+        if (signal.reason?.statusCode === 504) {
+          const error = streamErrorOf(signal.reason)
+          controller.enqueue(new TextEncoder().encode(sseEvent("error", { type: "error", error })))
+          controller.close()
+        } else {
+          controller.error(signal.reason || new Error("request aborted"))
+        }
+      }
+      signal?.addEventListener("abort", abort, { once: true })
+      if (signal?.aborted) abort()
+    },
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read()
+        if (finished) return
+        if (done) {
+          cleanup()
+          reader.releaseLock()
+          controller.close()
+        } else {
+          controller.enqueue(value)
+        }
+      } catch (error) {
+        if (!cleanup()) return
+        reader.releaseLock()
+        controller.error(error)
+      }
+    },
+    async cancel(reason) {
+      if (!cleanup()) return
+      try { await reader.cancel(reason) } finally { reader.releaseLock() }
+    },
+  }, { highWaterMark: 0 })
+}
+
+function streamResponse(proc, turn, body, signal, onFinish) {
   turn.attach()
   const step = turn.registerResponse(body)
   const msgId = "msg_" + randomUUID().replace(/-/g, "").slice(0, 24)
-  const stream = makeAnthropicStream(proc, turn, body, msgId, signal, step)
+  const stream = responseLifetime(makeAnthropicStream(proc, turn, body, msgId, signal, step), signal, onFinish)
   if (body.stream === false) {
     return jsonResponseFromStream(stream, body.model, msgId)
   }
@@ -6185,9 +6644,8 @@ export const AntigravityBridgePlugin = async () => {
                 : fetchInput?.url || ""
             if (/\/count[_-]tokens(?:$|[/?#])/i.test(requestUrl)) {
               try {
-                const raw = init.body != null
-                  ? (typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body))
-                  : (typeof fetchInput?.text === "function" ? await fetchInput.text() : "")
+                const signal = init.signal !== undefined ? init.signal : fetchInput?.signal
+                const raw = await readRequestBody(fetchInput, init, signal)
                 const parsed = JSON.parse(raw)
                 if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.messages)) {
                   return jsonError(400, "invalid count_tokens request")
@@ -6197,6 +6655,8 @@ export const AntigravityBridgePlugin = async () => {
                   headers: { "Content-Type": "application/json" },
                 })
               } catch (error) {
+                const signal = init.signal !== undefined ? init.signal : fetchInput?.signal
+                if (signal?.aborted) throw signal.reason || error
                 return jsonError(400, error.message)
               }
             }
@@ -6211,12 +6671,17 @@ export const AntigravityBridgePlugin = async () => {
               return jsonError(401, `${notSignedIn}: sign in again in magpie, or run \`agy\` in a terminal`, undefined,
                 { headers: { "X-Magpie-Sign-In": "expired" } })
             }
+            const clientSignal = init.signal !== undefined ? init.signal : fetchInput?.signal
+            const scope = requestScope(clientSignal)
+            const requestStartedAt = Date.now()
             let body
             try {
-              const raw = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body)
+              const raw = await readRequestBody(fetchInput, init, scope.signal)
               body = JSON.parse(raw)
               validateBody(body)
             } catch (error) {
+              scope.cleanup()
+              if (clientSignal?.aborted) throw clientSignal.reason || error
               return jsonError(error.statusCode ?? 400, error.message)
             }
 
@@ -6226,19 +6691,22 @@ export const AntigravityBridgePlugin = async () => {
             // derives a key, instructions or history from the body.
             const layout = requestLayout(body)
             body = { ...foldSplitCalls(canonicalBody(body)), model: requestedModel }
-            if (isOrchestrator(requestedModel)) return jsonError(400, orchestratorRefusal(requestedModel), undefined, { noRetry: true })
-            const model = resolveAgyModel(await loadModelCatalog(agy), requestedModel, body)
-            const selection = { model: requestedModel, effort: requestedEffort(body) }
-            // an account's conversations are its own: its agy has them
-            const convKey = (home ? `acct:${path.basename(home)}:` : "") + conversationKey(body)
-            const trailing = trailingMessages(body)
-            const isFresh = trailing.history.length === 0
-            const resultBlocks = extractToolResults(body)
-            const callerWorkDir = namedWorkDirectory(body, init)
-            const workDir = workDirectory(callerWorkDir)
-            const instructions = sessionInstructions(body, callerWorkDir)
-
+            if (isOrchestrator(requestedModel)) {
+              scope.cleanup()
+              return jsonError(400, orchestratorRefusal(requestedModel), undefined, { noRetry: true })
+            }
             try {
+              scope.signal.throwIfAborted()
+              const model = resolveAgyModel(await waitForRequest(loadModelCatalog(agy), scope.signal), requestedModel, body)
+              const selection = { model: requestedModel, effort: requestedEffort(body) }
+              // an account's conversations are its own: its agy has them
+              const convKey = (home ? `acct:${path.basename(home)}:` : "") + conversationKey(body)
+              const trailing = trailingMessages(body)
+              const isFresh = trailing.history.length === 0
+              const resultBlocks = extractToolResults(body)
+              const callerWorkDir = namedWorkDirectory(body, init)
+              const workDir = workDirectory(callerWorkDir)
+              const instructions = sessionInstructions(body, callerWorkDir)
               const tools = normalizeTools(body)
               for (const message of body.messages) {
                 if (message.role !== "assistant" || !Array.isArray(message.content)) continue
@@ -6259,8 +6727,8 @@ export const AntigravityBridgePlugin = async () => {
                   { reqId, convKey, layout, nonstream: body.stream === false })
               }
               const acquireOpts = { model, selection, tools, workDir, instructions, history: trailing.history,
-                messages: body.messages, layout, nonstream: body.stream === false, reqId, convKey,
-                hasToolResults: resultBlocks.length > 0, userId: body.metadata?.user_id || "", signal: init.signal }
+                messages: body.messages, layout, nonstream: body.stream === false, reqId, convKey, requestStartedAt,
+                hasToolResults: resultBlocks.length > 0, userId: body.metadata?.user_id || "", signal: scope.signal }
               const begin = (proc, history) => beginTurn(proc, history, body, callerWorkDir, model, selection)
               // Every request is a one-shot conversation: it opens an agy
               // session of its own and the process is stopped when the response
@@ -6274,8 +6742,10 @@ export const AntigravityBridgePlugin = async () => {
               // prompt opens its own session instead of joining this one.
               const requestKey = `${convKey}#${reqId}`
               const { proc, turn } = await acquireProc(agy, requestKey, acquireOpts, isFresh, true, begin)
-              return streamResponse(proc, turn, body, init.signal)
+              return await streamResponse(proc, turn, body, scope.signal, scope.cleanup)
             } catch (error) {
+              scope.cleanup()
+              if (clientSignal?.aborted) throw clientSignal.reason || error
               return jsonError(error.statusCode ?? 502, error.message, error.code, { noRetry: error.noRetry })
             }
           }),
@@ -6303,7 +6773,8 @@ export const AntigravityBridgePlugin = async () => {
         // asked what it offers. magpie keeps the list it had and the
         // user's picks with it; a cold host's short list dropped every
         // other pick (Archivemylife on X: the picks didn't stick).
-        if (cachedModelCatalog.isFallback || (!acpOfferedModels && (modelCatalogRefreshPromise || offeredProbePromise))) {
+        const state = modelState()
+        if (state.cachedModelCatalog.isFallback || ((!state.acpOfferedModels || state.offeredStale) && (state.modelCatalogRefreshPromise || state.offeredProbePromise))) {
           out[Symbol.for("magpie.fellBack")] = true
         }
         for (const model of catalog.models) {

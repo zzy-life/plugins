@@ -6,6 +6,10 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
 
 **[English → README.en.md](README.en.md)** ｜ 来源、版权与迁移说明见 [NOTICE.md](NOTICE.md)
 
+本轮与 `magpie-community/plugins` 的选择性同步、未移植项及验收状态见
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)（调研 2026-11-20，维护 2026-11-21）。这不是整包升级；
+现有 cloak、同义词与提示词改写/投递、429 判定及 agent/MCP 防御均保留。
+
 ## 这是什么
 
 插件以 Magpie provider 的形式运行。客户端发来 Anthropic Messages 格式的请求，插件把它
@@ -13,8 +17,8 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
 流式响应。
 
 - 底层是真正的 agy CLI，走它自带的 ACP 通道。ACP 握手里的 `clientInfo` 是本插件自己的
-  包名和版本（`opencode-agy-cli-auth`），不冒充 Zed 或其它编辑器。插件自己只在一种情况下请求 Google
-  的接口：agy 因地区拒绝 `/usage` 时，按 agy 的方式读额度（见「额度」）。
+  包名和版本（`opencode-agy-cli-auth`），不冒充 Zed 或其它编辑器。插件直接请求 Google
+  接口仅用于额度查询：地区拒绝回退，或可续期令牌临近过期时避免启动可能弹登录的 CLI（见「额度」）。
 - 客户端自己的工具（读写文件、执行命令等）通过 MCP 暴露给模型。插件将工具调用返回给
   客户端执行；客户端在后续请求中发送结果，插件在新 ACP 会话中以文本重放历史和结果。
 - 账号风险不由插件决定。Google 的使用政策变化时，插件无法替你保证账号不受限制。
@@ -93,7 +97,7 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
 - 支持 OpenCode 风格 provider 插件的 Magpie。额度查询已在 Magpie 0.1.1599 上验证。
 - agy 版本低于 1.4.12 时，会话会被拒绝（见「工具桥接」）；低于 1.1.11 时，额度查询也会被
   拒绝，以免旧版本把 `/usage` 当成模型提示词。
-- **自动更新**：插件启动的 agy 进程默认带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，免得进程池里的
+- **自动更新**：插件启动的 agy 进程默认带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，免得并发请求的
   多个进程同时更新同一个可执行文件。你自己在终端里运行的 agy 不受影响，照常更新。你自己设置了
   `AGY_CLI_DISABLE_AUTO_UPDATE`（包括设为 `false`）时，插件原样使用你的值。只通过本插件使用
   agy 的话，请定期在终端里运行一次 `agy` 让它更新：版本过旧本身也更显眼。插件自己装的那份由插件
@@ -134,11 +138,12 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
 
 ## 并发
 
-- 插件自己的进程池上限由 `AGY_BRIDGE_MAX_PROCS` 决定，默认 16 个 agy 进程。
+- 插件同时运行的 agy 进程上限由 `AGY_BRIDGE_MAX_PROCS` 决定，默认 16。
+  每个请求使用独立进程与 ACP 会话，响应结束后终止，不跨请求复用进程或续接 session。
 - Magpie 的 Providers 页有单独的 Concurrency 设置，可填 0–1000，0 表示不限制。
   你在页面里改的值会覆盖 `package.json` 里 `magpie.maxConcurrency` 的默认声明（16）。
-- 进程池已满、又找不到可以淘汰的进程时，插件返回 HTTP 503。建议两处数值保持一致：
-  Providers 页的并发数超过进程池上限，多出来的请求就会得到 503。
+- 并发进程槽位已满时，插件返回 HTTP 503。建议两处数值保持一致：
+  Providers 页的并发数超过插件进程上限，多出来的请求就会得到 503。
 
 ## 平台
 
@@ -163,6 +168,11 @@ your location"），尽管它自己查的额度已经拿到了。这时插件按
 `retrieveUserQuotaSummary`。快到期的访问令牌只在内存里续期，不写回。这次查询也失败时，账号显示
 agy 的拒绝原因，不显示数字。
 
+可续期令牌临近过期时，额度查询也会直接走上述接口，避免启动可能打开登录页的 agy print。
+`invalid_grant` 作为认证失败处理；续期不写凭据，不改变生成请求的认证路径。
+失败退避绑定凭据和 agy 路径；未找到 CLI 时不长期退避，安装后下次查询即可重试。
+这些用量增量改动的集成后验证状态见 [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。
+
 未登录的 agy 一运行就会在浏览器里打开 Google 登录页，所以插件在为额度或模型列表运行 agy 之前，
 先看系统钥匙串（macOS）或凭据管理器（Windows）里 agy 存的登录，只读有没有、何时到期。没有登录、
 登录已过期且无法续期、或 agy 已在这份登录上失败过时，不运行 agy，账号显示登录已过期，直到重新登录。
@@ -173,7 +183,7 @@ agy 的拒绝原因，不显示数字。
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `AGY_PATH` | 按 PATH 查找 | 指定 agy 可执行文件 |
-| `AGY_BRIDGE_MAX_PROCS` | 16 | agy 进程池上限 |
+| `AGY_BRIDGE_MAX_PROCS` | 16 | 同时运行的请求独立 agy 进程上限 |
 | `AGY_BRIDGE_THINKING` | 开启 | 设为 `0` 关闭思考摘要 |
 | `AGY_BRIDGE_EFFORT` | 未设置 | 强制思考等级：`minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 | `AGY_BRIDGE_MINIMAL_AGENT` | 关闭 | 设为 `1` 去掉 agy 自带的提示组件，见下文「精简 agent」 |
@@ -181,6 +191,10 @@ agy 的拒绝原因，不显示数字。
 | `AGY_BRIDGE_IDLE_MS` | 600000 | 进程空闲多久后回收 |
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | 状态文件路径 |
 | `AGY_BRIDGE_START_TIMEOUT_MS` / `_TURN_TIMEOUT_MS` | 60 秒 / 5 分钟 | 进程启动、agy 无输出的超时 |
+| `AGY_BRIDGE_REQUEST_TIMEOUT_MS` | 0（关闭） | 可选生成请求总截止时间（毫秒），覆盖目录等待、启动、生成至响应结束；启用后超时按 504 表达 |
+| `AGY_BRIDGE_MAX_PENDING_BYTES` | 8388608（8 MiB） | 内部未消费事件的字节上限，不是累计输出长度上限；溢出明确报错 |
+| `AGY_BRIDGE_TELEMETRY` | 默认关闭遥测（help 支持时） | CLI 支持时添加 `--disable-telemetry`；设为 `1` 恢复上游诊断遥测 |
+| `AGY_BRIDGE_EVENTS` | 开启 | 设为 `0` 关闭桥接事件日志（含请求结束汇总） |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688（112 KiB） | 重放历史提示词的字节预算 |
 | `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | 额度查询的总时间预算，最高 18000 |
 | `AGY_BRIDGE_STORED_SIGNIN` | 未设置 | 设为 `skip` 时插件不读 agy 存的登录 |
@@ -188,6 +202,21 @@ agy 的拒绝原因，不显示数字。
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | 插件启动的 agy 设为 `true` | agy 自己的变量。你设置了就原样传给 agy，见「环境要求」 |
 | `AGY_BRIDGE_PREFILL` | 开启 | 设为 `0` 恢复对 assistant 预填尾巴的原生 400 拒绝，见「助手预填」 |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | 英文系统提示行 | 预填片段渲染时的提示行文本（发给模型） |
+
+## 输出、取消与限制
+
+- 默认推理档位为 **medium**；显式选择变体或 `AGY_BRIDGE_EFFORT` 可覆盖。
+- 支持 `Request` 自带的 body/signal，也支持 fetch 的 init body/signal；显式 init 值优先。
+  取消与超时需要实际代理传递断连信号，真实部署仍需人工联调。
+- SSE 按需消费，内部未消费事件受 `AGY_BRIDGE_MAX_PENDING_BYTES` 限制；持续被消费的长文本
+  不会因累计超过 8 MiB 而截断。该参数不是总内存上限，溢出时终止请求并报错，不伪装正常结束。
+- 总截止时间默认关闭，不新增固定时长截断长输出；启用后不随持续输出续期。
+  若 SSE 响应头已经发送，超时通过流内错误表达，不能改写已发送的 HTTP 状态。
+- 客户端 `max_tokens` **当前不透传，也不保证生效**；模型目录中的 `limit` 是能力声明，
+  不是已执行的输出限制。插件不按该声明本地硬截断正文，也不通过通知过滤提高上游输出上限。
+- 异常空回复仅检测报错，不自动补问；有效工具调用不是空回复，完全空白的正常 `end_turn` 仍允许返回。
+
+API 协议不变。同步取舍、验证结果与待验收项见 [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。
 
 ## 精简 agent（`AGY_BRIDGE_MINIMAL_AGENT=1`）
 
@@ -223,8 +252,8 @@ agy 自己的系统提示词，只剩插件的一行工具说明和客户端的�
   不再拿静态目录冒充账号的型号。可以试：升级 agy 后重新登录（Magpie 里点 Sign in，或终端运行
   `agy` 后 /logout 再 /login）；用个人 Google 账号（@gmail.com）而不是 Workspace 账号；如设置了
   `AGY_ADC_AUTH` 就去掉；关掉把你放到 Antigravity 未开放地区的 VPN 或代理。
-- **HTTP 503**：进程池满。提高 `AGY_BRIDGE_MAX_PROCS` 和 Providers 页的 Concurrency，
-  或者减少同时进行的会话。
+- **HTTP 503**：并发进程槽位满。提高 `AGY_BRIDGE_MAX_PROCS` 和 Providers 页的 Concurrency，
+  或者减少同时进行的请求。
 - **额度显示 "Limits not available" 或报版本错误**：该窗口没有可测量的数据；版本错误则
   把 agy 升级到 1.1.11 以上。
 - **图片请求返回 HTTP 400**：当前 agy 没有声明图片能力（需要 1.5.0 以上）。另外只接受
@@ -245,11 +274,17 @@ agy 自己的系统提示词，只剩插件的一行工具说明和客户端的�
 
 ```sh
 bun test packages/agy-cli        # 在仓库根目录
+bun test ./packages/agy-cli/cloak.test.mjs # 导入 bun:test，不能使用 node
 bun scripts/check.mjs agy-cli
 ```
 
 测试用假的 agy 进程（`test/` 下的 ACP stdio 服务）跑完整的 ACP 与 MCP 链路，不调用真实
 agy，不消耗额度。
+
+2026-11-21 模拟回归：output-reliability 17 项、lifecycle 19 项、catalog 41 项、cloak 8 项通过；
+usage 为 37 通过、3 个模拟 Windows 专用用例跳过。完整命令与验收边界见
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。旧 usage-settlement 中仍有 3 个工具续接脚本
+依赖已删除的同 session 架构，不能据此宣称整个历史套件通过。真实代理断连和账号链路仍需人工联调。
 
 ## License
 

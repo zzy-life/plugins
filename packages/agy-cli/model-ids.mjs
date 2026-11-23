@@ -9,15 +9,27 @@
 // in it, plus the bare family id itself even when agy lists no variant of
 // that name (the catalog serves it as its default).
 
-let rows = null
-let index = new Map()
+import { currentHome } from "./account.mjs"
 
-export function storeCatalogRows(list) {
-  rows = Array.isArray(list) ? list.filter(model => model && typeof model.id === "string" && model.id) : null
-  index = null
+const catalogs = new Map()
+function catalogState(home = currentHome()) {
+  const key = home ?? ""
+  let state = catalogs.get(key)
+  if (!state) {
+    state = { rows: null, index: null }
+    catalogs.set(key, state)
+  }
+  return state
+}
+
+export function storeCatalogRows(list, home = currentHome()) {
+  const state = catalogState(home)
+  state.rows = Array.isArray(list) ? list.filter(model => model && typeof model.id === "string" && model.id) : null
+  state.index = null
 }
 
 export function catalogRows() {
+  const { rows } = catalogState()
   return rows ? [...rows] : null
 }
 
@@ -40,8 +52,11 @@ function listedNames(description) {
 }
 
 export function nameIndex() {
-  if (index) return index
-  index = new Map()
+  const state = catalogState()
+  if (state.index) return state.index
+  const { rows } = state
+  const index = new Map()
+  state.index = index
   if (rows) {
     const families = new Map()
     const claims = new Map() // display name -> the families that use it

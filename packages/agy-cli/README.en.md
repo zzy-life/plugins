@@ -52,7 +52,33 @@ channel: Antigravity's models over ACP. The differences:
 - **Usage**: this plugin reads agy's own `/usage` report; Antigravity ACP reads
   the quota each reply carries.
 
+## Text-only generation (without `--agent`)
+
+Requests without client tools (omitted `tools`, `tools: []`, or `tool_choice: none`)
+use agy's default agent, without `--agent` or the MCP bridge. Each request still
+starts its own process and ACP session, cleans up when the response ends, and
+carries its own history instead of reusing a session across requests.
+
+A temporary `AGENTS.md` asks the model to return text, HTML or JSON directly,
+without files, commands or tools. This is guidance only. Execution is blocked by
+a wildcard `PreToolUse` hook in `.agents/hooks.json` that returns
+`decision: "deny"`, including for read-only tools that skip ACP permission prompts.
+**Built-in tools may remain visible and the model may try to call them; this
+blocks execution rather than hiding function declarations.** It relies on agy
+loading and honoring its hooks, not on an OS sandbox.
+
+This path requires **agy 1.5.19 or later**, the version on which ACP hook behavior
+was verified, not a claim about when hooks were introduced. Older or unrecognized
+versions are rejected before `session/new`, never silently run without the guard.
+Existing prompt rewriting, synonyms and history delivery stay unchanged; callers
+need no new request fields or options. Explicit `AGY_BRIDGE_MINIMAL_AGENT=1` keeps
+the dedicated agent path described below, even without client tools.
+
 ## Tool bridge
+
+Requests with usable client tools retain the temporary `magpie-bridge` agent
+(`tools: []`, `inheritMcp: false`, `inheritCustomizations: false`), started with
+`--agent magpie-bridge`.
 
 agy reaches `--ide-mcp-port` by running `nc 127.0.0.1 <port>`. The plugin puts
 a private `nc` first on agy's PATH, which connects that line to the plugin's own
@@ -87,12 +113,12 @@ MCP server. The control port listens on loopback only, with a token per process.
 - **Tool calls**: batched and consecutive calls are supported. The client runs
   the tools, and results are replayed in the history of a later request; the
   plugin does not wait for tool results in the original agy process.
-- **Isolation**: your global MCP configuration is never read. Every agy process
-  runs with a temporary agent, and every permission request agy raises for its
-  own tools (shell, file edits, browser) is refused. A request for one of the
-  client's tools on the bridge's `ide-tools` server is allowed once, since that
-  tool runs in the client under the client's own permissions. Real actions
-  happen on the client side.
+- **Isolation**: text-only generation uses the default agent with a temporary
+  `PreToolUse` hook denying all tool execution (see above). The tool bridge uses
+  a temporary dedicated agent without inherited MCP or customizations. Permission
+  requests for agy's own tools are refused; declared client tools on `ide-tools`
+  are allowed once and run in the client under its permissions. Both paths keep
+  the existing customization-isolation flags.
 - **Assistant prefill**: requests that end with a text-only assistant message
   (SillyTavern presets, "continue"/"impersonate", bot frameworks) are served
   instead of rejected. See "Assistant prefill" below.
@@ -130,8 +156,9 @@ prefill run; the models a client gets remain agy's decision.
   folder is on the /config volume, so it survives a restart. An agy you
   installed yourself comes first. Signing in from Magpie
   needs agy 1.5.0 or later (`agy acp --login`); with an older one, run `agy` in
-  a terminal once to sign in. Text and tool calls have been verified on 1.4.12
-  and 1.5.0; image input needs 1.5.0.
+  a terminal once to sign in. Dedicated-agent text and tool calls were verified
+  on 1.4.12 and 1.5.0; default-agent text generation requires 1.5.19 or later.
+  Image input also needs the CLI to advertise image capability (available since 1.5.0).
 - A Magpie build with OpenCode-style provider plugin support. Usage reporting was
   verified on Magpie 0.1.1599.
 - agy older than 1.4.12 is refused for sessions (see "Tool bridge"), and older
@@ -342,7 +369,9 @@ the plugin's one-line tool note and the client's system prompt (sent in one
 of the two ways above). The original author measured about 8,400 input
 tokens per model call with agy's prompt and about 500 without. The cost is
 that upstream no longer sees agy's own request shape, which is why it is
-off unless you turn it on.
+off unless you turn it on. When enabled, even requests without tools retain
+`--agent magpie-bridge` and the original `tools: []` isolation rather than using
+the default-agent hook path.
 
 ## Troubleshooting
 

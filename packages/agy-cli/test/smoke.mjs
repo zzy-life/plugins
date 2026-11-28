@@ -57,7 +57,7 @@ const log = value => fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify(
 const send = value => process.stdout.write(JSON.stringify(value) + "\n")
 
 if (argv.includes("--version")) {
-  process.stdout.write("1.5.0\n")
+  process.stdout.write("1.5.19\n")
   process.exit(0)
 }
 if (argv.includes("/usage")) {
@@ -121,6 +121,10 @@ if (argv[0] !== "acp") {
 const flag = name => { const index = argv.indexOf(name); return index < 0 ? null : argv[index + 1] }
 const agentName = flag("--agent")
 const agentConfig = agentName ? fs.readFileSync(path.join(process.cwd(), ".agents", "agents", agentName, "agent.md"), "utf8") : ""
+const instructionsPath = path.join(process.cwd(), "AGENTS.md")
+const instructions = fs.existsSync(instructionsPath) ? fs.readFileSync(instructionsPath, "utf8") : ""
+const hooksPath = path.join(process.cwd(), ".agents", "hooks.json")
+const hooks = fs.existsSync(hooksPath) ? JSON.parse(fs.readFileSync(hooksPath, "utf8")) : null
 const agentLog = flag("--log-file")
 const idePort = flag("--ide-mcp-port")
 const addDir = flag("--add-dir")
@@ -484,7 +488,7 @@ async function handle(message) {
           sessionCapabilities: { resume: {}, close: {} },
           ...(process.env.FAKE_AGY_APPEND === "0" ? {} : { _meta: { antigravity: { systemPrompt: { append: true } } } }),
         },
-        agentInfo: { name: "Antigravity ACP Server", version: process.env.FAKE_AGY_IMAGES === "omit" ? "1.4.12" : "1.5.0" },
+        agentInfo: { name: "Antigravity ACP Server", version: process.env.FAKE_AGY_IMAGES === "omit" ? "1.4.12" : "1.5.19" },
         authMethods: [],
       }
     case "session/new":
@@ -501,7 +505,7 @@ async function handle(message) {
       await connectIde()
       log({
         type: "init", args: argv, pid: process.pid, convId: session.id, resumed: message.method === "session/resume", update: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
-        cwd: process.cwd(), addDir, agentConfig, clientInfo, systemAppend: params._meta?.antigravity?.systemPrompt?.append ?? null,
+        cwd: process.cwd(), addDir, agentConfig, instructions, hooks, clientInfo, systemAppend: params._meta?.antigravity?.systemPrompt?.append ?? null,
         tools, idePort,
       })
       return { sessionId: session.id, models: { currentModelId: model, availableModels: [] }, configOptions: configOptions() }
@@ -821,12 +825,12 @@ const legacyModel = "agy-cli/gemini-test-low"
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model, messages: [{ role: "user", content: "the second account " + Date.now() }] }),
     }))
-    const secondInit = inits().slice(initsBefore).find(event => event.args.includes("--agent"))
+    const secondInit = inits().slice(initsBefore).find(event => event.args.includes("--log-file"))
     check("the added account's requests run agy in its home", secondInit?.home === home && !!secondInit.ssh && !secondInit.args.includes("--gemini-dir"), JSON.stringify(secondInit && { home: secondInit.home, ssh: secondInit.ssh, args: secondInit.args }))
 
     const firstBefore = inits().length
     await readSSE(await callFetch({ model, messages: [{ role: "user", content: "the first account " + Date.now() }] }))
-    const firstInit = inits().slice(firstBefore).find(event => event.args.includes("--agent"))
+    const firstInit = inits().slice(firstBefore).find(event => event.args.includes("--log-file"))
     check("agy's own account still runs in the user's home", firstInit?.home === os.homedir() && firstInit.ssh !== "127.0.0.1 0 127.0.0.1 0", JSON.stringify(firstInit && { home: firstInit.home, ssh: firstInit.ssh }))
     const firstUsageBefore = logs().filter(event => event.type === "usage").length
     await plugin.auth.usage(async () => ({ key: "agy" }), {})
@@ -1004,7 +1008,8 @@ async function launchedModel(body) {
   check("input_tokens reported", (usage?.input_tokens ?? 0) > 0)
   const init = inits().at(-1)
   const user = lastOf("user")
-  check("ACP session uses the isolated agent", ["tools: []", "inheritMcp: false", "inheritCustomizations: false"].every(line => init.agentConfig.includes(line)), init.agentConfig)
+  check("text-only ACP session uses the default agent", !init.args.includes("--agent") && !init.agentConfig, JSON.stringify(init.args))
+  check("text-only workspace guides direct responses and denies every tool", init.instructions.includes("Do not call tools") && init.hooks?.["magpie-text-only"]?.PreToolUse?.[0]?.matcher === "*", JSON.stringify(init.hooks))
   check("agy keeps its own prompt components by default", !init.agentConfig.includes("excludeDefaultComponents"), init.agentConfig)
   check("ACP client names itself, not an editor", init.clientInfo?.name === "opencode-agy-cli-auth" && init.clientInfo?.version === JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, JSON.stringify(init.clientInfo))
   // bzs_1 on X (11-15): Antigravity turns away agents' prompts appended to
@@ -1013,7 +1018,7 @@ async function launchedModel(body) {
   check("client system prompt goes in the first user turn",
     user.text.startsWith("<external_system_instructions>\nSYSTEM-PROMPT-MARKER\n</external_system_instructions>") &&
     user.text.includes("<current_turn>\nhello world"), JSON.stringify(user.text))
-  check("client tools are served through the ide-tools port", !!init.idePort && !logs().some(event => event.type === "ncExit"))
+  check("text-only requests do not start an ide-tools bridge", !init.idePort && !init.args.includes("--ide-mcp-port"))
 }
 
 {
@@ -1390,7 +1395,9 @@ let nativeConv
 
   for (const capability of ["0", "omit"]) {
     process.env.FAKE_AGY_IMAGES = capability
-    const body = { ...first, metadata: { user_id: "legacy-image-" + capability } }
+    // Keep the old-version image-capability case on the existing tool path;
+    // default-agent text generation has its own newer hook-version requirement.
+    const body = { ...first, tools: [echoTool], metadata: { user_id: "legacy-image-" + capability } }
     const before = logs().filter(event => event.type === "user").length
     const rejected = await callFetch(body)
     const error = await rejected.json()
@@ -3021,7 +3028,7 @@ for (const location of ["inline", "system", "developer", "user"]) {
 
 {
   // the bridge's sessions; the bare `agy acp` model probe only lists models
-  const sessions = inits().filter(event => event.args.includes("--agent"))
+  const sessions = inits().filter(event => event.args.includes("--log-file"))
   const without = sessions.filter(event => !event.args.includes("--include-default-customizations=false"))
   check("an agy whose acp --help lists it starts without the machine's own customizations (#1166)", sessions.length > 0 && without.length === 0, JSON.stringify(without.map(event => event.args)))
 }

@@ -17,7 +17,8 @@ function workDir(kit, name) {
 }
 
 const BUN = "C:\\Users\\Test\\magpie\\bun.exe"
-const body = (text) => baseBody({ model: "agy-cli/gemini-4-argon", tools: [], messages: [{ role: "user", content: text }] })
+// These cases exercise the MCP path; text-only requests no longer need a shim.
+const body = (text) => baseBody({ model: "agy-cli/gemini-4-argon", messages: [{ role: "user", content: text }] })
 
 function buildsOf(kit) {
   return kit.otherSpawns.filter(({ args }) => args[0] === "build")

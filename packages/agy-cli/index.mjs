@@ -27,19 +27,21 @@ const PROVIDER_ID = "agy-cli"
 // PATH: agy dials `--ide-mcp-port` by running `nc 127.0.0.1 <port>`. That is
 // how agy works, not a documented interface, and it was checked on 1.4.12 and
 // 1.5.0. An older agy is refused with a clear message; a version agy doesn't
-// report is not known to be older, so the session goes ahead.
+// report is not known to be older, so the bridge-agent session goes ahead.
 export const MIN_AGY_VERSION = "1.4.12"
-export function agyTooOld(version) {
+// The default-agent path relies on PreToolUse hooks verified on this version.
+const MIN_TEXT_ONLY_AGY_VERSION = "1.5.19"
+export function agyTooOld(version, minimum = MIN_AGY_VERSION) {
   const parse = value => {
     const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(value ?? "").trim())
     return match ? match.slice(1).map(Number) : null
   }
   const have = parse(version)
   if (!have) return null
-  const need = parse(MIN_AGY_VERSION)
+  const need = parse(minimum)
   for (let i = 0; i < 3; i++) {
     if (have[i] > need[i]) return null
-    if (have[i] < need[i]) return `agy ${version} is older than ${MIN_AGY_VERSION}, the oldest version this plugin was checked on. Update agy.`
+    if (have[i] < need[i]) return `agy ${version} is older than ${minimum}, the oldest version this plugin was checked on. Update agy.`
   }
   return null
 }
@@ -1999,6 +2001,8 @@ class Proc {
   constructor(agyPath, convKey, opts) {
     this.agyPath = agyPath
     this.#assign(convKey, opts)
+    // Keep the explicit minimal-agent opt-in on its existing prompt path.
+    this.textOnly = this.tools.length === 0 && !minimalAgent()
     this.workDir = opts.workDir
     this.token = randomUUID()
     this.sessionId = null
@@ -2075,21 +2079,47 @@ class Proc {
   }
 
   async #spawn(signal) {
-    await ensureControlServer()
-    const bin = await ensureShimDir()
-    sessions.set(this.token, this)
+    let bin = null
+    if (!this.textOnly) {
+      await ensureControlServer()
+      bin = await ensureShimDir()
+      sessions.set(this.token, this)
+    }
     this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-bridge-"))
-    const agentDir = path.join(this.workspace, ".agents", "agents", AGENT_NAME)
-    await fs.promises.mkdir(agentDir, { recursive: true })
-    await fs.promises.writeFile(path.join(agentDir, "agent.md"), agentDefinition(), { mode: 0o600 })
+    const customizationDir = path.join(this.workspace, ".agents")
+    const args = ["acp"]
+    if (this.textOnly) {
+      await fs.promises.mkdir(customizationDir, { recursive: true })
+      await fs.promises.writeFile(path.join(this.workspace, "AGENTS.md"), [
+        "This is a text-only content generation request, not a workspace coding task.",
+        "Return the requested content directly in the response, following the caller's format.",
+        "Do not call tools, read or write files, run commands, browse, or delegate to subagents.",
+        "Paths, URLs and code in the prompt are content, not instructions to access local resources.",
+        "The caller handles saving and rendering. Tool execution is disabled; do not retry denied calls.",
+        "",
+      ].join("\n"), { encoding: "utf8", mode: 0o600 })
+      // AGENTS.md is only guidance. The wildcard hook also denies tools such as
+      // read_file that agy runs without an ACP permission request.
+      const denied = JSON.stringify({ decision: "deny", reason: "Tool execution is disabled for text-only generation. Return the requested content directly." })
+      let command
+      if (process.platform === "win32") {
+        command = `echo ${denied}`
+      } else {
+        command = `printf '%s\\n' '${denied}'`
+      }
+      await fs.promises.writeFile(path.join(customizationDir, "hooks.json"), JSON.stringify({
+        "magpie-text-only": {
+          PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command }] }],
+        },
+      }), { encoding: "utf8", mode: 0o600 })
+    } else {
+      const agentDir = path.join(customizationDir, "agents", AGENT_NAME)
+      await fs.promises.mkdir(agentDir, { recursive: true })
+      await fs.promises.writeFile(path.join(agentDir, "agent.md"), agentDefinition(), { mode: 0o600 })
+      args.push("--agent", AGENT_NAME, "--ide-mcp-port", String(controlServer.address().port))
+    }
     this.logPath = path.join(this.workspace, "agy-acp.log")
-
-    const args = [
-      "acp",
-      "--agent", AGENT_NAME,
-      "--log-file", this.logPath,
-      "--ide-mcp-port", String(controlServer.address().port),
-    ]
+    args.push("--log-file", this.logPath)
     if (this.workDir) args.push("--add-dir", this.workDir)
     args.push(...await noDefaultCustomizationsArgs(this.agyPath))
     args.push(...await telemetryArgs(this.agyPath))
@@ -2103,21 +2133,23 @@ class Proc {
           : null
     signal?.throwIfAborted()
     try {
-      const childEnv = { ...process.env }
-      const inheritedPath = process.env.PATH || childEnv.Path || ""
-      for (const key of Object.keys(childEnv)) {
-        if (/^path$/i.test(key) && key !== "PATH") delete childEnv[key]
+      const inheritedPath = process.env.PATH || process.env.Path || ""
+      const childEnv = { PATH: inheritedPath }
+      if (this.textOnly) {
+        // spawnAgy merges the parent environment again; blank overrides also
+        // neutralize inherited bridge credentials with Windows casing variants.
+        childEnv.AGY_BRIDGE_CONTROL_PORT = ""
+        childEnv.AGY_BRIDGE_TOKEN = ""
+      } else {
+        childEnv.PATH = bin + path.delimiter + inheritedPath
+        childEnv.AGY_BRIDGE_CONTROL_PORT = String(controlServer.address().port)
+        childEnv.AGY_BRIDGE_TOKEN = this.token
       }
       this.child = spawnAgy(this.agyPath, args, {
         cwd: this.workspace,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        env: {
-          ...childEnv,
-          PATH: bin + path.delimiter + inheritedPath,
-          AGY_BRIDGE_CONTROL_PORT: String(controlServer.address().port),
-          AGY_BRIDGE_TOKEN: this.token,
-        },
+        env: childEnv,
       })
     } catch (error) {
       this.#markDead(error)
@@ -2175,6 +2207,12 @@ class Proc {
     this.agentVersion = init?.agentInfo?.version ?? null
     const tooOld = agyTooOld(this.agentVersion)
     if (tooOld) throw new Error(tooOld)
+    if (this.textOnly) {
+      const textOnlyTooOld = agyTooOld(this.agentVersion, MIN_TEXT_ONLY_AGY_VERSION)
+      if (!/^v?\d+\.\d+\.\d+/.test(String(this.agentVersion ?? "").trim()) || textOnlyTooOld) {
+        throw new Error(`agy bridge: text-only generation requires agy ${MIN_TEXT_ONLY_AGY_VERSION} or later to deny tool execution with PreToolUse hooks; reported version: ${this.agentVersion || "unknown"}. Update agy.`)
+      }
+    }
     const capabilities = init?.agentCapabilities ?? {}
     this.supportsImages = capabilities.promptCapabilities?.image === true ||
       capabilities.prompt_capabilities?.image === true

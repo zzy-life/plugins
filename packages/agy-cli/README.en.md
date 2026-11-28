@@ -146,7 +146,13 @@ prefill run; the models a client gets remain agy's decision.
   it updates: an old version stands out too. The copy the plugin installed is
   kept current by the plugin: checked a minute after it starts and every 6
   hours after, and a new version is downloaded, checked and tried before it
-  replaces the old one. Not when you set `AGY_CLI_DISABLE_AUTO_UPDATE`.
+  replaces the old one. In Magpie's Providers page, open the `agy-cli` settings
+  and turn off **Auto-update agy CLI** (on by default) to skip these updates.
+  Changes apply at the next scheduled check without a restart; they do not cancel
+  an update already in progress or prevent installation when agy is missing.
+  The switch only controls the plugin-installed copy, not a system agy or its
+  self-updates if you explicitly allow them. Setting `AGY_CLI_DISABLE_AUTO_UPDATE`
+  still disables the plugin's background updates even when the switch is on.
 
 ## Install
 

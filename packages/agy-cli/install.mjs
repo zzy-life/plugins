@@ -291,14 +291,17 @@ export async function updateOwnAgy({ signal, bin = ownPath(), used, platform = a
 
 let keeping = false
 // keepAgyCurrent checks for a newer agy a minute after the plugin starts
-// and every six hours after, as magpie keeps its own Claude Code current.
-export function keepAgyCurrent(findAgy) {
+// and every six hours after. Read enabled each time so Magpie's switch
+// takes effect without a restart; keep scheduling while it is off.
+export function keepAgyCurrent(findAgy, enabled = () => true) {
   if (keeping) return
   keeping = true
   const tick = async () => {
     try {
-      const was = await updateOwnAgy({ used: findAgy() })
-      if (was === "updated") console.error(`agy-cli: updated its agy to ${installedVersion()}`)
+      if (enabled()) {
+        const was = await updateOwnAgy({ used: findAgy() })
+        if (was === "updated") console.error(`agy-cli: updated its agy to ${installedVersion()}`)
+      }
     } catch (error) {
       console.error(`agy-cli: couldn't update its agy: ${error?.message || error}`)
     }

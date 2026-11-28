@@ -7,6 +7,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { gzipSync } from "node:zlib"
 import { EventEmitter } from "node:events"
 import { agyPlatform, drained, installAgy, installedVersion, untarMember, updateOwnAgy } from "./install.mjs"
@@ -44,6 +45,7 @@ const sha = (b) => createHash("sha512").update(b).digest("hex")
 let server
 const files = new Map() // path → body
 let manifest = null
+let manifestRequests = 0
 let slow = false
 let root
 
@@ -53,6 +55,7 @@ beforeAll(() => {
     async fetch(req) {
       const url = new URL(req.url)
       if (url.pathname.startsWith("/manifests/")) {
+        manifestRequests++
         return manifest ? Response.json({ ...manifest, url: `http://127.0.0.1:${server.port}${manifest.url}` }) : new Response("no", { status: 404 })
       }
       const body = files.get(url.pathname)
@@ -80,6 +83,7 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-install-"))
   files.clear()
   manifest = null
+  manifestRequests = 0
   slow = false
 })
 
@@ -181,6 +185,95 @@ test.if(unix)("only the plugin's own copy is kept current, and not when the user
   expect(await updateOwnAgy({ bin, platform: "linux_amd64", env: {}, used: bin })).toBe("updated")
   expect(Bun.spawnSync([bin]).stdout.toString()).toContain("agy 1.6.0")
   expect(installedVersion(bin)).toBe("1.6.0")
+})
+
+test("Magpie's CLI update switch is read live before each scheduled check", async () => {
+  const originalEnv = process.env
+  const originalSetTimeout = globalThis.setTimeout
+  const scheduled = []
+  const reads = []
+  let enabled = false
+  const input = { magpie: { option(provider, key) {
+    reads.push([provider, key])
+    return enabled
+  } } }
+  try {
+    process.env = { ...originalEnv, XDG_DATA_HOME: root, LOCALAPPDATA: root }
+    for (const key of Object.keys(process.env)) {
+      if (key.toUpperCase() === "AGY_CLI_DISABLE_AUTO_UPDATE") delete process.env[key]
+    }
+    const bin = ownAgyPath(process.env, os.homedir())
+    process.env.AGY_PATH = bin
+    fs.mkdirSync(path.dirname(bin), { recursive: true })
+    fs.writeFileSync(bin, "fixture; never executed", { mode: 0o755 })
+    fs.writeFileSync(bin + ".version", "1.5.9\n")
+    release("1.5.9")
+
+    // Isolate keeping and its callback so repeated runs do not share a singleton.
+    for (const name of ["install.mjs", "index.mjs"]) {
+      const entry = new URL(`./${name}`, import.meta.url)
+      const source = fs.readFileSync(entry, "utf8").replace(/from "(\.\/[^"\n]+)"/g, (_, target) => {
+        let dependency = new URL(target, entry)
+        if (target === "./install.mjs") dependency = pathToFileURL(path.join(root, "install.mjs"))
+        return `from ${JSON.stringify(dependency.href)}`
+      })
+      fs.writeFileSync(path.join(root, name), source)
+    }
+    const { AntigravityBridgePlugin } = await import(pathToFileURL(path.join(root, "index.mjs")).href)
+
+    // Capture only the updater's timers; fetch can use its own real timers.
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      if (delay === 60_000 || delay === 6 * 60 * 60 * 1000) {
+        const timer = { run: () => callback(...args), delay, unref() { this.unreferenced = true } }
+        scheduled.push(timer)
+        return timer
+      }
+      return originalSetTimeout(callback, delay, ...args)
+    }
+    const plugin = await AntigravityBridgePlugin(input)
+    const option = plugin.auth.options.find(option => option.key === "auto_update_cli")
+    expect(option.default).toBe(true)
+    expect(option.labels.zh).toBe("自动更新 agy CLI")
+    expect(option.descriptions.en).toContain("first-time installation is unaffected")
+    expect(reads).toEqual([])
+    expect(scheduled).toHaveLength(1)
+    expect(scheduled[0].delay).toBe(60_000)
+    expect(scheduled[0].unreferenced).toBe(true)
+
+    await scheduled.shift().run()
+    expect(reads).toEqual([["agy-cli", "auto_update_cli"]])
+    expect(manifestRequests).toBe(0)
+    expect(scheduled).toHaveLength(1)
+    expect(scheduled[0].delay).toBe(6 * 60 * 60 * 1000)
+    expect(scheduled[0].unreferenced).toBe(true)
+
+    enabled = true
+    await scheduled.shift().run()
+    expect(manifestRequests).toBe(1)
+
+    enabled = false
+    await scheduled.shift().run()
+    expect(manifestRequests).toBe(1)
+
+    // An unset value and a host without the Magpie API keep updates on.
+    enabled = undefined
+    await scheduled.shift().run()
+    expect(manifestRequests).toBe(2)
+    delete input.magpie
+    await scheduled.shift().run()
+    expect(manifestRequests).toBe(3)
+
+    // The UI switch must not override an explicit environment setting.
+    process.env.AGY_CLI_DISABLE_AUTO_UPDATE = "false"
+    await scheduled.shift().run()
+    expect(manifestRequests).toBe(3)
+    expect(scheduled).toHaveLength(1)
+    expect(scheduled[0].delay).toBe(6 * 60 * 60 * 1000)
+    expect(fs.readFileSync(bin, "utf8")).toBe("fixture; never executed")
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+    process.env = originalEnv
+  }
 })
 
 test("waiting on a full stream leaves no listener behind", async () => {

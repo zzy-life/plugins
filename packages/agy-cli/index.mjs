@@ -6563,11 +6563,22 @@ function readUsageOf(home) {
   return inAccount(home, () => read())
 }
 
-export const AntigravityBridgePlugin = async () => {
-  keepAgyCurrent(findAgy)
+export const AntigravityBridgePlugin = async (input = {}) => {
+  keepAgyCurrent(findAgy, () => input.magpie?.option?.(PROVIDER_ID, "auto_update_cli") !== false)
   return {
     auth: {
       provider: PROVIDER_ID,
+      options: [{
+        key: "auto_update_cli",
+        label: "Auto-update agy CLI",
+        labels: { zh: "自动更新 agy CLI", en: "Auto-update agy CLI" },
+        description: "Update only the CLI installed by this plugin. Changes take effect at the next scheduled check; first-time installation is unaffected.",
+        descriptions: {
+          zh: "仅自动更新插件自行安装的 CLI。修改后从下一次定时检查生效，不影响首次安装。",
+          en: "Update only the CLI installed by this plugin. Changes take effect at the next scheduled check; first-time installation is unaffected.",
+        },
+        default: true,
+      }],
       // Magpie's hook for the CLI a plugin runs through: a sign-in on a
       // machine without agy (magpie in Docker) installs it first, into the
       // plugin's own folder (install.mjs). OpenCode ignores it.

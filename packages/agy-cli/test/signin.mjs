@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import { backgroundBlocked, cannotSignIn, emailOf, forgetStoredSignIn, isDead, noteDead, parseStored, readStoredSignIn, storedEmail, storedSignIn, storedSignInNow } from "../signin.mjs"
 
 const NOW = Date.parse("2026-11-13T00:00:00Z")
@@ -66,6 +69,72 @@ test("readStoredSignIn asks each system's keyring the way go-keyring stores it",
     assert.equal((await readStoredSignIn({ platform: "darwin", exec: mac(44), env })).state, "unknown")
   }
   assert.equal(calls.length, before)
+})
+
+test("default-home file sign-in is fingerprinted on Linux and SSH without querying a real keyring", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-signin-test-"))
+  t.after(() => fs.rm(home, { recursive: true, force: true }))
+  const folder = path.join(home, ".gemini", "antigravity-cli")
+  await fs.mkdir(folder, { recursive: true })
+  const file = path.join(folder, "antigravity-oauth-token")
+  const exec = async () => { assert.fail("file sign-in must not read a system keyring") }
+  assert.equal((await readStoredSignIn({ platform: "linux", env: { HOME: home }, exec })).state, "unknown")
+  await fs.writeFile(file, stored({ access_token: "one", refresh_token: "r", expiry: "2026-11-14T00:00:00Z" }))
+  const first = await readStoredSignIn({ platform: "linux", env: { HOME: home }, exec, now: NOW })
+  assert.equal(first.state, "present")
+  assert.equal(first.expiresAt, Date.parse("2026-11-14T00:00:00Z"))
+  await fs.writeFile(file, stored({ access_token: "two", refresh_token: "r2" }))
+  const second = await readStoredSignIn({ platform: "linux", env: { HOME: home }, exec })
+  assert.notEqual(first.fp, second.fp)
+  for (const platform of ["win32", "darwin"]) {
+    const env = { HOME: home, USERPROFILE: home, SSH_CONNECTION: "fixture" }
+    assert.equal((await readStoredSignIn({ platform, env, exec })).fp, second.fp)
+  }
+  assert.equal((await readStoredSignIn({ platform: "linux", env: { HOME: home, AGY_BRIDGE_STORED_SIGNIN: "skip" }, exec })).state, "unknown")
+})
+
+test("SSH without a default-home token is signed out without querying a keyring", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-signin-test-"))
+  t.after(() => fs.rm(home, { recursive: true, force: true }))
+  const exec = async () => { assert.fail("SSH file sign-in must not query a system keyring") }
+  for (const platform of ["linux", "freebsd", "darwin", "win32"]) {
+    const env = { HOME: home, USERPROFILE: home, SSH_CONNECTION: "fixture" }
+    const result = await readStoredSignIn({ platform, env, home: null, exec })
+    assert.deepEqual(result, { state: "missing" }, platform)
+    assert.match(cannotSignIn(result), /isn't signed in/)
+  }
+  for (const platform of ["linux", "freebsd"]) {
+    assert.deepEqual(await readStoredSignIn({ platform, env: { HOME: home }, home: null, exec }), { state: "unknown" })
+  }
+  for (const override of [
+    { AGY_BRIDGE_STORED_SIGNIN: "skip" }, { GEMINI_API_KEY: "k" }, { GOOGLE_API_KEY: "k" },
+    { AGY_ADC_AUTH: "1" }, { GOOGLE_GENAI_USE_VERTEXAI: "1" },
+  ]) {
+    const env = { HOME: home, USERPROFILE: home, SSH_CONNECTION: "fixture", ...override }
+    assert.deepEqual(await readStoredSignIn({ platform: "win32", env, home: null, exec }), { state: "unknown" })
+  }
+  assert.deepEqual(await readStoredSignIn({ platform: "linux", env: { SSH_CONNECTION: "fixture" }, home: null, exec }), { state: "unknown" })
+})
+
+test("SSH unreadable default-home credentials remain unknown and Windows prefers USERPROFILE", async t => {
+  const home = path.join(os.tmpdir(), "agy-signin-read-error-fixture")
+  const file = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+  const reads = []
+  let code
+  t.mock.method(fs, "readFile", async (actual, encoding) => {
+    reads.push({ actual, encoding })
+    throw Object.assign(new Error("synthetic read failure"), { code })
+  })
+  const exec = async () => { assert.fail("SSH file sign-in must not query a system keyring") }
+  for (const platform of ["linux", "darwin", "win32"]) {
+    const env = { HOME: home, USERPROFILE: home, SSH_CONNECTION: "fixture" }
+    if (platform === "win32") env.HOME = path.join(home, "different-home")
+    for (code of ["EACCES", "EPERM"]) {
+      assert.deepEqual(await readStoredSignIn({ platform, env, home: null, exec }), { state: "unknown" }, `${platform}: ${code}`)
+      assert.deepEqual(reads.at(-1), { actual: file, encoding: "utf8" })
+    }
+  }
+  assert.equal(reads.length, 6)
 })
 
 test("one read serves a burst; a dead sign-in blocks background runs until another is stored", async () => {

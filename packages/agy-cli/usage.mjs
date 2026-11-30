@@ -4,10 +4,11 @@ import os from "node:os"
 import path from "node:path"
 import { agySpawnSpec, childEnv as agyChildEnv } from "./platform.mjs"
 import { modelsInGroup } from "./model-ids.mjs"
-import { cannotSignIn, isDead, noteDead, storedSignIn, storedToken } from "./signin.mjs"
+import { cannotSignIn, isDead, noteDead, storedSignIn } from "./signin.mjs"
+import { currentHome } from "./account.mjs"
 
-const DEFAULT_TIMEOUT_MS = 15_000
-const MAX_TIMEOUT_MS = 18_000 // Magpie bounds an auth.usage call to 20 seconds.
+const DEFAULT_TIMEOUT_MS = 45_000
+const MAX_TIMEOUT_MS = 120_000
 const MAX_OUTPUT_BYTES = 1024 * 1024
 
 // kind: "auth" (agy says it needs a sign-in), "timeout" (output: what agy
@@ -19,8 +20,6 @@ class UsageError extends Error {
     this.output = output
   }
 }
-
-const SIGN_IN_TALK = /accounts\.google\.com|oauth|sign[ -]?in|log[ -]?in|authenticat|browser/i
 
 const text = value => typeof value === "string" ? value.trim() : ""
 const field = (value, camel, snake) => value?.[camel] ?? value?.[snake]
@@ -34,16 +33,6 @@ function withoutDiagnostics(output) {
 
 const ELIGIBILITY = /eligibility check failed|not eligible|unsupported (?:country|region)|does not support google tos/i
 const NETWORK = /\b(?:eof|timeout|timed out|deadline exceeded|no such host|connection (?:refused|reset)|network|proxy|tls|ssl|certificate)\b/i
-
-// refusedEligibility says agy turned the run away on its eligibility
-// check. agy's print mode waits for that verdict before any command,
-// /usage too, and stops there when Antigravity says it doesn't serve the
-// account where it is (UNSUPPORTED_LOCATION), though the quota read agy
-// made meanwhile had its answer. (A check that failed on the network
-// says "Eligibility check failed: EOF"; that one is left alone.)
-function refusedEligibility(output) {
-  return ELIGIBILITY.test(output)
-}
 
 // Google's 403 #3501 at agy's eligibility check: Google turns the account
 // itself away, and agy refuses every command with it, `agy models`, print
@@ -109,8 +98,11 @@ function commandFailure(output) {
   if (LICENSE_REFUSAL.test(withoutDiagnostics(output))) return new UsageError(LICENSE_REFUSED)
   const eligibility = ELIGIBILITY.test(output)
   const network = NETWORK.test(output)
+  if (network && /timeout|timed out|deadline exceeded/i.test(output)) {
+    return new UsageError("agy usage query timed out. Check network or proxy settings.", { kind: "timeout" })
+  }
   if (network) return new UsageError(`agy usage ${eligibility ? "eligibility check " : ""}failed on a network request. Check network or proxy settings.`)
-  if (eligibility) return new UsageError("agy reports that this account is not eligible for Antigravity.")
+  if (eligibility) return new UsageError("agy reports that this account is not eligible for Antigravity. Its print-mode /usage cannot provide quota here; no direct API or TUI fallback is used.")
   return new UsageError("agy could not read usage. Run `agy` in a terminal to check its status.")
 }
 
@@ -262,7 +254,7 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, onTreeKil
       kind: "timeout", output: Buffer.concat(stdout).toString("utf8") + "\n" + Buffer.concat(stderr).toString("utf8"),
     }))
     if (signal?.aborted) return abort()
-    if (Date.now() >= deadline) return finish(new UsageError("agy usage query timed out."))
+    if (Date.now() >= deadline) return late()
     try {
       const command = agySpawnSpec(file, args)
       child = spawn(command.file, command.args, {
@@ -273,8 +265,8 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, onTreeKil
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       })
-    } catch {
-      finish(new UsageError("agy usage could not start the CLI."))
+    } catch (error) {
+      finish(new UsageError("agy usage could not start the CLI.", { kind: error?.code === "ENOENT" ? "missing" : "" }))
       return
     }
     signal?.addEventListener("abort", abort, { once: true })
@@ -287,7 +279,9 @@ function run(file, args, { cwd, env, deadline, signal, maxOutputBytes, onTreeKil
     }
     child.stdout.on("data", collect(stdout))
     child.stderr.on("data", collect(stderr))
-    child.on("error", () => finish(new UsageError("agy usage could not start the CLI.")))
+    child.on("error", error => finish(new UsageError("agy usage could not start the CLI.", {
+      kind: error?.code === "ENOENT" ? "missing" : "",
+    })))
     // exit, not close: a descendant may inherit the pipe and keep it open.
     // Drain the already-written output through close for a normal parent exit.
     child.on("exit", () => stop(true))
@@ -304,94 +298,20 @@ function supportedVersion(output) {
   return major > 1 || major === 1 && (minor > 1 || minor === 1 && patch >= 11)
 }
 
-// ---- the quota read agy makes, made directly ----------------------------
-//
-// Recorded from agy 1.5.9's own /usage (CLOUD_CODE_URL pointed at a
-// recording proxy, 2026-11-16): with its stored Google sign-in it asks
-//   POST <Code Assist>/v1internal:loadCodeAssist {"metadata":{"ideType":"ANTIGRAVITY"}}
-// for the account's project (cloudaicompanionProject), then
-//   POST <Code Assist>/v1internal:retrieveUserQuotaSummary {"project":"<that project>"}
-// whose reply is the groups /usage prints, in camelCase. Both carry
-// User-Agent "antigravity/cli/<version> (aidev_client; os_type=<GOOS>;
-// arch=<GOARCH>; cl=<changelist>; auth_method=<auth_method>)" and
-// Content-Type application/json. With loadCodeAssist naming an ineligible
-// tier and no current one, agy still read the quota (200) and then
-// refused /usage with "Eligibility check failed: …" (01dadada on X:
-// 绕过查额度前询问地区限制就可以查到). So when agy refuses for that, the
-// same two requests are made here, the same way, and nothing else.
+const versionCache = new Map()
 
-const CODE_ASSIST = "https://daily-cloudcode-pa.googleapis.com"
-const TOKEN_URL = "https://oauth2.googleapis.com/token"
-// The installed-app OAuth client agy signs in with (its token is renewed
-// with the same client; the retired antigravity plugin used it too).
-// Google says such a client's secret isn't one. Written in parts so secret
-// scanners don't take it for a leak.
-const CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep" + ".apps.googleusercontent.com"
-const CLIENT_SECRET = ["GOCSPX", "K58FWR486LdLJ1mLB8sXC4z6qDAf"].join("-")
-// The build changelist each agy release puts in its User-Agent (cl=), read
-// from its requests; a release not listed goes with the newest known one.
-const CLS = { "1.5.9": "1021519450" }
-const NEWEST_CL = "1021519450"
-const GOOS = { darwin: "darwin", linux: "linux", win32: "windows" }
-const GOARCH = { arm64: "arm64", x64: "amd64" }
-
-export function quotaUserAgent(version, authMethod, platform = process.platform, arch = process.arch) {
-  return `antigravity/cli/${version} (aidev_client; os_type=${GOOS[platform] ?? platform}; arch=${GOARCH[arch] ?? arch}; cl=${CLS[version] ?? NEWEST_CL}; auth_method=${authMethod || "consumer"})`
+// An update at the same path must invalidate both version and late-result reuse.
+async function binaryKey(file) {
+  try {
+    const real = await fs.realpath(file)
+    const stat = await fs.stat(real)
+    return `${real}\0${stat.mtimeMs}\0${stat.size}`
+  } catch {
+    return ""
+  }
 }
 
-const companion = p => typeof p === "string" ? p : typeof p?.id === "string" ? p.id : ""
-
-// readQuotaDirect is retrieveUserQuotaSummary's reply for agy's stored
-// sign-in, as agy asks it. An access token with under two minutes left is
-// renewed in memory only; agy's stored sign-in is never written.
-export async function readQuotaDirect({
-  env = process.env, version, deadline, signal,
-  stored = storedToken, fetch: fetchFn = globalThis.fetch, now = Date.now,
-} = {}) {
-  const left = () => deadline - now()
-  const timed = () => {
-    if (left() <= 0) throw new UsageError("agy usage query timed out.")
-    const t = AbortSignal.timeout(left())
-    return signal ? AbortSignal.any([signal, t]) : t
-  }
-  const sign = await stored()
-  const token = sign?.token
-  if (!token) throw new UsageError("agy's stored sign-in couldn't be read.")
-  let access = text(token.access_token)
-  const ends = Date.parse(token.expiry ?? "")
-  if (!access || Number.isFinite(ends) && ends > 0 && ends - now() < 2 * 60 * 1000) {
-    if (!text(token.refresh_token)) throw new UsageError("agy's stored sign-in has expired.")
-    const res = await fetchFn(TOKEN_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: token.refresh_token, client_id: CLIENT_ID, client_secret: CLIENT_SECRET }).toString(),
-      signal: timed(),
-    })
-    let fresh
-    try { fresh = JSON.parse(await res.text()) } catch {}
-    if ((res.status === 400 || res.status === 401) && fresh?.error === "invalid_grant") {
-      throw new UsageError("agy's stored sign-in couldn't be renewed.", { kind: "auth" })
-    }
-    access = res.ok ? text(fresh?.access_token) : ""
-    if (!access) throw new UsageError("agy's stored sign-in couldn't be renewed.")
-  }
-  const base = (text(env.CLOUD_CODE_URL) || CODE_ASSIST).replace(/\/+$/, "")
-  const headers = {
-    "User-Agent": quotaUserAgent(version, text(sign.auth_method)),
-    Authorization: "Bearer " + access,
-    "Content-Type": "application/json",
-    "Accept-Encoding": "gzip",
-  }
-  const call = async (method, body) => {
-    const res = await fetchFn(`${base}/v1internal:${method}`, { method: "POST", headers, body: JSON.stringify(body), signal: timed() })
-    const reply = await res.text()
-    if (res.status !== 200) throw new UsageError(`Antigravity's ${method} answered ${res.status}.`)
-    try { return JSON.parse(reply) } catch { throw new UsageError(`Antigravity's ${method} answered with no JSON.`) }
-  }
-  const project = companion((await call("loadCodeAssist", { metadata: { ideType: "ANTIGRAVITY" } }))?.cloudaicompanionProject)
-  if (!project) throw new UsageError("Antigravity names no project for this account.")
-  return call("retrieveUserQuotaSummary", { project })
-}
+const GATEWAY_NO_FOLDER = "agy usage cannot read this Google account while the app gateway is enabled without a gateway-free directory. Update agy to a version supporting --gemini_dir."
 
 export async function fetchUsage(agy, {
   env = process.env,
@@ -399,11 +319,27 @@ export async function fetchUsage(agy, {
   maxOutputBytes = MAX_OUTPUT_BYTES,
   signal,
   tempRoot = os.tmpdir(),
-  quota = readQuotaDirect,
-  direct = false,
+  geminiDir = async () => ({ gateway: false, dir: null }),
 } = {}) {
   if (!agy) throw new UsageError("agy CLI not found. Install it and run `agy` once to sign in.")
   const deadline = Date.now() + timeout(timeoutMs)
+  let folderTimer
+  let abortFolder
+  let folder
+  try {
+    const interrupted = new Promise((_resolve, reject) => {
+      abortFolder = () => reject(new UsageError("agy usage query was cancelled.", { kind: "cancel" }))
+      if (signal?.aborted) return abortFolder()
+      signal?.addEventListener("abort", abortFolder, { once: true })
+      folderTimer = setTimeout(() => reject(new UsageError("agy usage query timed out.", { kind: "timeout" })), Math.max(1, deadline - Date.now()))
+    })
+    folder = await Promise.race([Promise.resolve().then(() => geminiDir(agy)), interrupted])
+  } finally {
+    clearTimeout(folderTimer)
+    signal?.removeEventListener("abort", abortFolder)
+  }
+  if (folder?.gateway && !folder.dir) throw new UsageError(GATEWAY_NO_FOLDER)
+  const folderArgs = folder?.gateway ? ["--gemini_dir", folder.dir] : []
   const directory = await fs.mkdtemp(path.join(tempRoot, "magpie-agy-usage-"))
   let pendingTreeKill = null
   try {
@@ -431,18 +367,26 @@ export async function fetchUsage(agy, {
       BROWSER: path.join(directory, process.platform === "win32" ? "open.cmd" : "open"),
     })
     const options = { cwd: directory, env: childEnv, deadline, signal, maxOutputBytes, onTreeKill: p => { pendingTreeKill = p } }
-    // --version needs no sign-in, so its hang is never read as one
-    const version = await run(agy, ["--version"], { ...options, deadline: Math.min(deadline, Date.now() + 3000) }).catch((error) => {
-      if (error?.kind === "timeout") throw new UsageError(error.message)
-      throw error
-    })
-    if (version.code !== 0) throw commandFailure(version.stderr)
-    if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
-    if (direct) {
-      const data = await quota({ env, version: version.stdout.trim(), deadline, signal })
-      return parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
+    const binary = await binaryKey(agy)
+    if (!binary) {
+      // cmd.exe can start successfully even when its target .cmd is missing.
+      // Detect that target separately so a missing CLI never gets long backoff.
+      try { await fs.access(agy) } catch (error) {
+        if (error?.code === "ENOENT") throw new UsageError("agy CLI not found. Install it and run `agy` once to sign in.", { kind: "missing" })
+      }
     }
-    const result = await run(agy, ["-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options)
+    let version = binary && versionCache.get(binary)
+    if (!version) {
+      // --version needs no sign-in. Its deadline is still a timeout, never auth.
+      version = await run(agy, ["--version"], options)
+      if (version.code !== 0) throw commandFailure(version.stderr)
+      if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
+      if (binary) versionCache.set(binary, { code: 0, stdout: version.stdout, stderr: "" })
+    }
+    const result = await run(agy, [...folderArgs, "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options)
+    if (folderArgs.length && result.code !== 0 && /(?:unknown|unrecognized|undefined|provided but not defined)[^\r\n]*gemini[-_]dir/i.test(result.stderr + "\n" + result.stdout)) {
+      throw new UsageError(GATEWAY_NO_FOLDER)
+    }
     let report
     try { report = JSON.parse(result.stdout) } catch {}
     if (result.code === 0 && report?.status === "SUCCESS") return parseUsageReport(report)
@@ -450,26 +394,7 @@ export async function fetchUsage(agy, {
     const said = report?.status && report.status !== "SUCCESS"
       ? text(report.error) || text(report.response)
       : result.stderr + "\n" + result.stdout
-    const failure = commandFailure(said)
-    // Refused on eligibility (a region Antigravity doesn't serve), not on
-    // a network failure: the quota is read the way agy reads it. Any
-    // failure of that read leaves agy's own answer standing: unknown,
-    // never zero or full.
-    if (failure.kind !== "auth" && refusedEligibility(said) && !NETWORK.test(said)) {
-      let data
-      try {
-        data = await quota({ env, version: version.stdout.trim(), deadline, signal })
-      } catch (error) {
-        if (signal?.aborted) throw new UsageError("agy usage query was cancelled.", { kind: "cancel" })
-        throw failure
-      }
-      try {
-        return parseUsageReport({ status: "SUCCESS", command: { name: "usage", data } })
-      } catch {
-        throw failure
-      }
-    }
-    throw failure
+    throw commandFailure(said)
   } finally {
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -488,75 +413,142 @@ export async function fetchUsage(agy, {
   }
 }
 
-// A read that failed isn't run again for this long, doubled for each
-// failure in a row, up to BACKOFF_MOST: agy is a process of its own, and one
-// that fails every few minutes all day helps nobody.
 const BACKOFF_FIRST_MS = 10 * 60 * 1000
+const BACKOFF_SLOW_MS = 60 * 1000
 const BACKOFF_MOST_MS = 6 * 60 * 60 * 1000
+const CALL_WAIT_MS = 17_000
+const LATE_KEPT_MS = 3 * 60 * 1000
 
-function backoff(n) {
-  return Math.min(BACKOFF_FIRST_MS * 2 ** Math.max(0, Math.min(n, 20) - 1), BACKOFF_MOST_MS)
+function backoff(n, slow) {
+  const first = slow ? BACKOFF_SLOW_MS : BACKOFF_FIRST_MS
+  return Math.min(first * 2 ** Math.max(0, Math.min(n, 20) - 1), BACKOFF_MOST_MS)
 }
 
 const NEEDS_SIGN_IN = "Sign in again from this account's Sign in in magpie, or run `agy` in a terminal; magpie doesn't run agy for usage until then."
+export const DUE_FOR_RENEWAL = "agy's sign-in is due to be renewed. The quota will be read after agy renews it on this account's next chat; usage does not renew it or open a sign-in page."
+export const STILL_READING = "agy is still reading this account's quota. The background query continues to its deadline; refresh again for its result."
+const CHANGED = "The account credentials or agy CLI changed while quota was being read. Refresh again."
 
-// No completed-result cache: sequential refreshes must see account/allowance changes.
-// What is kept is what keeps agy from being run when it can't answer:
-// - agy's stored sign-in is read first (signin.mjs), and agy isn't run when
-//   there is none, or it has ended with nothing to renew it: the read says
-//   the sign-in has expired (signIn "expired"), which magpie shows on the
-//   account, and nothing starts a Google sign-in in the background.
-// - an explicit authentication rejection, or an ended token hanging silently
-//   or with sign-in talk, blocks further background runs for that credential.
-//   Diagnostic-only output isn't evidence of a browser sign-in.
-// - any other failure isn't run again for backoff(n).
+// Only overlapping reads share a query. A successful result nobody waited for
+// is kept for three minutes and consumed once, not a normal success cache.
 export function createUsageReader(resolveAgy, options = {}) {
-  const { signIn = () => storedSignIn(), now = () => Date.now(), ...fetchOptions } = options
-  const pending = new Map()
-  let held = null
+  const { signIn = storedSignIn, now = Date.now, waitMs = CALL_WAIT_MS, ...fetchOptions } = options
+  let active = null
+  let observationSerial = 0
+  let selectedSerial = 0
   let saidExpired = false
-  const expired = (why) => {
+  const unavailable = error => ({ windows: [], error, signIn: "kept" })
+  const expired = why => {
     saidExpired = true
     return { windows: [], error: `${why}. ${NEEDS_SIGN_IN}`, signIn: "expired" }
   }
-  return async () => {
+  const identity = async () => {
+    const serial = ++observationSerial
     let stored
-    try { stored = await signIn() } catch { stored = { state: "unknown" } }
+    try { stored = await signIn({ fresh: true }) } catch { stored = { state: "unknown" } }
+    const agy = resolveAgy()
+    const binary = agy ? await binaryKey(agy) : ""
+    const id = JSON.stringify([currentHome(), stored?.state, stored?.fp, agy, binary])
+    return { id, stored, agy, serial }
+  }
+  const select = observed => {
+    // A slow keyring read begun earlier cannot replace a newer observation.
+    if (observed.serial < selectedSerial) {
+      if (active?.id === observed.id) return active
+      return null
+    }
+    selectedSerial = observed.serial
+    if (!active || active.id !== observed.id) {
+      // Invalidate the whole generation, not just a cache key: a late failure
+      // from the old credential must not mark the new credential dead.
+      active?.pending?.controller.abort()
+      active = { ...observed, pending: null, held: null, late: null }
+    }
+    return active
+  }
+  const settle = (state, outcome) => {
+    if (!outcome.error) {
+      const reply = { ...outcome.result, signIn: saidExpired ? "renewed" : "kept" }
+      state.held = null
+      saidExpired = false
+      return reply
+    }
+    const error = outcome.error
+    const message = error instanceof UsageError ? error.message : "agy usage query failed. Check the CLI and temporary-directory permissions."
+    if (error?.kind === "cancel" || error?.kind === "missing") return unavailable(message)
+    // Deadlines and startup OAuth diagnostics are not authentication rejection.
+    const auth = error?.kind === "auth"
+    if (auth && state.stored?.state === "present") {
+      noteDead(state.stored)
+      return expired("agy's sign-in no longer works")
+    }
+    const n = (state.held?.n ?? 0) + 1
+    state.held = { n, until: now() + backoff(n, error?.kind === "timeout"), error: message, auth }
+    if (auth) saidExpired = true
+    return { windows: [], error: message, signIn: auth ? "expired" : "kept" }
+  }
+  return async () => {
+    const asked = Date.now()
+    let observed
+    try { observed = await identity() } catch { return unavailable("agy usage could not locate the CLI.") }
+    const state = select(observed)
+    if (!state) return unavailable(CHANGED)
+    const { stored, agy } = observed
     const why = cannotSignIn(stored)
     if (why) return expired(why)
     if (isDead(stored)) return expired("agy's sign-in no longer works")
-    const key = stored?.state === "present" ? stored.fp : "unknown"
-    let agy
-    try {
-      agy = resolveAgy()
-      if (agy && held && held.key === key && held.agy === agy && now() < held.until) {
-        return { windows: [], error: held.error, signIn: held.auth ? "expired" : "kept" }
+    if (!agy) return unavailable("agy CLI not found. Install it and run `agy` once to sign in.")
+    if (state.late) {
+      const late = state.late
+      state.late = null
+      if (now() - late.at < LATE_KEPT_MS) return structuredClone(late.reply)
+    }
+    if (state.held && now() < state.held.until) {
+      return { windows: [], error: state.held.error, signIn: state.held.auth ? "expired" : "kept" }
+    }
+    if (!state.pending) {
+      if (stored?.state === "present" && stored.expiresAt > 0 && stored.expiresAt - now() < 2 * 60 * 1000) {
+        if (stored.canRenew) return unavailable(DUE_FOR_RENEWAL)
+        return expired("agy's sign-in is about to expire and cannot be renewed")
       }
-      const direct = stored?.state === "present" && stored.canRenew && stored.expiresAt > 0 && stored.expiresAt - now() < 2 * 60 * 1000
-      if (!pending.has(agy)) {
-        const query = fetchUsage(agy, { ...fetchOptions, direct }).finally(() => {
-          if (pending.get(agy) === query) pending.delete(agy)
+      const controller = new AbortController()
+      let signal = controller.signal
+      if (fetchOptions.signal) signal = AbortSignal.any([signal, fetchOptions.signal])
+      const entry = { waiting: 0, controller, done: null }
+      entry.done = fetchUsage(agy, { ...fetchOptions, signal })
+        .then(result => ({ result }), error => ({ error }))
+        .then(async outcome => {
+          if (active !== state) return unavailable(CHANGED)
+          // Check again even if no refresh occurred during the query.
+          const latest = await identity()
+          if (active !== state) return unavailable(CHANGED)
+          if (latest.id !== state.id) {
+            select(latest)
+            return unavailable(CHANGED)
+          }
+          if (!select(latest)) return unavailable(CHANGED)
+          const reply = settle(state, outcome)
+          if (entry.waiting === 0 && !outcome.error) state.late = { reply, at: now() }
+          return reply
         })
-        pending.set(agy, query)
-      }
-      const result = { ...structuredClone(await pending.get(agy)), signIn: saidExpired ? "renewed" : "kept" }
-      held = null
-      saidExpired = false
-      return result
-    } catch (error) {
-      const message = error instanceof UsageError ? error.message : "agy usage query failed. Check the CLI and temporary-directory permissions."
-      if (error?.kind === "cancel") return { windows: [], error: message, signIn: "kept" }
-      const output = String(error.output ?? "")
-      const auth = error?.kind === "auth" || error?.kind === "timeout" && stored?.state === "present" && stored.expired &&
-        (!output.trim() || SIGN_IN_TALK.test(withoutDiagnostics(output)))
-      if (auth && stored?.state === "present") {
-        noteDead(stored)
-        return expired("agy's sign-in no longer works")
-      }
-      const n = held?.key === key && held.agy === agy ? held.n + 1 : 1
-      held = agy ? { key, agy, n, until: now() + backoff(n), error: message, auth } : null
-      if (auth) saidExpired = true
-      return { windows: [], error: message, signIn: auth ? "expired" : "kept" }
+        .catch(() => unavailable("agy usage query failed. Check the CLI and temporary-directory permissions."))
+        .finally(() => { if (state.pending === entry) state.pending = null })
+      state.pending = entry
+    }
+    const entry = state.pending
+    entry.waiting++
+    let timer
+    try {
+      const gaveUp = new Promise(resolve => {
+        timer = setTimeout(resolve, Math.max(0, waitMs - (Date.now() - asked)), null)
+      })
+      const reply = await Promise.race([entry.done, gaveUp])
+      if (active !== state) return unavailable(CHANGED)
+      if (reply) return structuredClone(reply)
+      return unavailable(STILL_READING)
+    } finally {
+      clearTimeout(timer)
+      entry.waiting--
     }
   }
 }

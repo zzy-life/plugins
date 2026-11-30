@@ -967,8 +967,14 @@ test("#1124: agy's retry banner after an empty first call never reaches the clie
       }
       const parsed = await readSse(await kit.request(baseBody({ metadata: { user_id: "retry-banner" },
         messages: [{ role: "user", content: "suggest" }] })))
-      assert.equal(parsed.error, null)
-      assert.equal(parsed.stopReason, "end_turn")
+      if (want) {
+        assert.equal(parsed.error, null)
+        assert.equal(parsed.stopReason, "end_turn")
+      } else {
+        // A banner alone is invalid output, not a successful blank reply.
+        assert.match(parsed.error?.message || "", /invalid output but no text or tool call/)
+        assert.equal(parsed.stopReason, null)
+      }
       assert.equal(replyText(parsed), want)
     })
   }
@@ -1142,7 +1148,7 @@ test("the same opening sent to several models at once is answered for each", asy
 // ------------------------------------------- #1166 machine customizations
 
 test("#1166: an agy whose acp --help lists the flag starts without the machine's own skills, asked once", async () => {
-  await withKit({ acpHelp: "Usage of acp:\n  --include-default-customizations\n    \tload the default customizations (default true)\n" }, async (kit) => {
+  await withKit({ acpHelp: "Usage of acp:\n  --gemini-dir string\n  --include-default-customizations\n    \tload the default customizations (default true)\n" }, async (kit) => {
     scriptedAgent(kit)
     for (const user of ["custom-a", "custom-b"]) {
       const reply = await readSse(await kit.request(baseBody({ metadata: { user_id: user }, messages: [{ role: "user", content: "hello " + user } ] })))
@@ -1154,13 +1160,14 @@ test("#1166: an agy whose acp --help lists the flag starts without the machine's
   })
 })
 
-test("#1166: an agy without the flag is never given it, so it still starts", async () => {
-  await withKit({}, async (kit) => {
+test("#1166: optional customization flag stays optional when an independent directory is available", async () => {
+  await withKit({ acpHelp: "  --gemini-dir string\n" }, async (kit) => {
     scriptedAgent(kit)
     const reply = await readSse(await kit.request(baseBody({ metadata: { user_id: "custom-old" }, messages: [{ role: "user", content: "hello old" }] })))
     assert.equal(reply.stopReason, "end_turn")
     assert.equal(kit.acpSpawns.length, 1)
-    assert.ok(!kit.acpSpawns[0].args.some((arg) => arg.startsWith("--include-default-customizations") || arg === "--gemini-dir"), kit.acpSpawns[0].args.join(" "))
+    assert.ok(!kit.acpSpawns[0].args.some((arg) => arg.startsWith("--include-default-customizations")), kit.acpSpawns[0].args.join(" "))
+    assert.ok(kit.acpSpawns[0].args.includes("--gemini-dir"))
   })
 })
 
@@ -1184,16 +1191,18 @@ test("#1166: an agy whose acp --help lists --gemini-dir runs in the bridge's own
   })
 })
 
-test("#1165: with agy's sign-in in a file under ~/.gemini (no keyring, Docker), agy stays on that folder", async () => {
+test("#1165: generation preserves a default-home file sign-in fallback without altering its token", async () => {
   await withKit({ acpHelp: GEMINI_DIR_HELP }, async (kit) => {
     const token = path.join(kit.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")
     fs.mkdirSync(path.dirname(token), { recursive: true })
     fs.writeFileSync(token, "{}", { mode: 0o600 })
     scriptedAgent(kit)
     const reply = await readSse(await kit.request(baseBody({ metadata: { user_id: "file-token" }, messages: [{ role: "user", content: "hello" }] })))
+    assert.equal(reply.error, null)
     assert.equal(reply.stopReason, "end_turn")
-    assert.ok(!kit.acpSpawns[0].args.includes("--gemini-dir"), kit.acpSpawns[0].args.join(" "))
-    assert.ok(kit.acpSpawns[0].args.includes("--include-default-customizations=false"))
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(kit.acpSpawns[0].args.includes("--gemini-dir"), false)
+    assert.equal(fs.readFileSync(token, "utf8"), "{}")
   })
 })
 
@@ -1211,12 +1220,13 @@ test("#1165: a folder AGY_BRIDGE_GEMINI_DIR names is used even with a file sign-
   })
 })
 
-test("#1166: AGY_BRIDGE_GEMINI_DIR=default leaves agy on the machine's own folder", async () => {
+test("#1166: AGY_BRIDGE_GEMINI_DIR=default preserves generation on agy's own directory", async () => {
   await withKit({ acpHelp: GEMINI_DIR_HELP, env: { AGY_BRIDGE_GEMINI_DIR: "default" } }, async (kit) => {
     scriptedAgent(kit)
     const reply = await readSse(await kit.request(baseBody({ metadata: { user_id: "home-default" }, messages: [{ role: "user", content: "hello" }] })))
+    assert.equal(reply.error, null)
     assert.equal(reply.stopReason, "end_turn")
-    assert.ok(!kit.acpSpawns[0].args.includes("--gemini-dir"), kit.acpSpawns[0].args.join(" "))
-    assert.ok(kit.acpSpawns[0].args.includes("--include-default-customizations=false"))
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(kit.acpSpawns[0].args.includes("--gemini-dir"), false)
   })
 })

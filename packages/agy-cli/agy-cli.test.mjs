@@ -22,6 +22,7 @@ for (const [name, mocks] of [
   ["signin.mjs", false],
   ["catalog.mjs", false],
   ["text-only.mjs", false],
+  ["tool-gate.mjs", false],
   ["step-usage.mjs", false],
   ["tool-schema.mjs", false],
   ["tool-summary.mjs", false],

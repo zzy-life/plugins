@@ -10,9 +10,9 @@ an `agy` process.
 
 See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for the selective sync with
 `magpie-community/plugins`, excluded changes and acceptance status (researched
-2026-11-20; maintained 2026-11-21). This is not a whole-package upgrade. Existing
+2026-11-29; maintained 2026-11-30). This is not a whole-package upgrade. Existing
 cloak, synonym and prompt rewriting/delivery, prompt-related 429 classification,
-and agent/MCP defenses are preserved.
+and MCP permission boundaries are preserved. Generation uses the default agent with a tool gate.
 
 ## What it is
 
@@ -23,9 +23,9 @@ response.
 
 - The work is done by the real agy CLI over the ACP channel it ships with. The
   ACP handshake's `clientInfo` is the plugin's own package name and version
-  (`opencode-agy-cli-auth`), not Zed or any other editor. Direct calls to Google's
-  endpoints are only for quota reads: a region-refusal fallback, or a renewable
-  token nearing expiry to avoid a CLI run that might open sign-in (see "Usage quota").
+  (`opencode-agy-cli-auth`), not Zed or any other editor. Quota is also read only
+  through agy's own `/usage`; the plugin no longer calls Google's internal quota
+  endpoints or renews OAuth tokens itself (see "Usage quota").
 - Tools that belong to the client, such as file reads, writes and shell commands,
   are exposed to the model over MCP. The plugin returns tool calls to the client
   for execution. The client sends results in a later request, and the plugin
@@ -52,7 +52,7 @@ channel: Antigravity's models over ACP. The differences:
 - **Usage**: this plugin reads agy's own `/usage` report; Antigravity ACP reads
   the quota each reply carries.
 
-## Text-only generation (without `--agent`)
+## Default agent and text-only generation (without `--agent`)
 
 Requests without client tools (omitted `tools`, `tools: []`, or `tool_choice: none`)
 use agy's default agent, without `--agent` or the MCP bridge. Each request still
@@ -67,26 +67,48 @@ a wildcard `PreToolUse` hook in `.agents/hooks.json` that returns
 blocks execution rather than hiding function declarations.** It relies on agy
 loading and honoring its hooks, not on an OS sandbox.
 
-This path requires **agy 1.5.19 or later**, the version on which ACP hook behavior
-was verified, not a claim about when hooks were introduced. Older or unrecognized
-versions are rejected before `session/new`, never silently run without the guard.
-Existing prompt rewriting, synonyms and history delivery stay unchanged; callers
-need no new request fields or options. Explicit `AGY_BRIDGE_MINIMAL_AGENT=1` keeps
-the dedicated agent path described below, even without client tools.
+**All generation, including requests with client tools, requires agy 1.5.19 or later.**
+This is the version on which the referenced upstream verified hook behavior; this
+sync uses simulations only, not real-CLI acceptance. Old, unknown or missing versions
+are rejected before `session/new`, with process cleanup. Existing prompt rewriting,
+synonyms and history delivery stay unchanged; callers need no new request fields.
+`AGY_BRIDGE_MINIMAL_AGENT=1` is deprecated: it warns once per process, without changing
+agents or removing default system components.
+
+Each generation workspace receives `AGENTS.md`, hooks and bundled-skill exclusions.
+The caller's directory is no longer added through `--add-dir`; the existing note
+still tells the model where client tools operate. Existing customization flags stay.
+Generation follows upstream's compatible directory selection: it normally tries the
+bridge's independent folder. Default-home file sign-in without a named folder, or
+explicit `AGY_BRIDGE_GEMINI_DIR=default`, keeps the original `.gemini`. If the desktop
+gateway is on in that path and the CLI supports the directory flag, a gateway-free
+linked mirror preserves file credentials and renewal, removing only `gateway/models`
+from the config copy. Without `--gemini-dir` support or when preparation fails, no
+directory flag is passed and the CLI uses its default folder; this alone no longer
+returns 503. Plugin-managed account homes keep their own file sign-in. Explicitly
+named folders do not automatically import the original account's credentials.
+These fallbacks retain workspace rules, skill exclusions and the tool gate, but may
+load global customizations from the original folder; complete isolation is not claimed.
+Directory selection and hooks are not an OS sandbox. Real-CLI rule loading and hook
+behavior still need manual verification.
 
 ## Tool bridge
 
-Requests with usable client tools retain the temporary `magpie-bridge` agent
-(`tools: []`, `inheritMcp: false`, `inheritCustomizations: false`), started with
-`--agent magpie-bridge`.
+Requests with usable client tools also use the default agent: no `--agent` and
+no `magpie-bridge/agent.md`. The private MCP bridge remains; `PreToolUse` allows
+only the fixed source prefix `mcp_ide-tools_*` and denies native tools and other
+MCP servers. The prefix is not per-tool authorization: ACP still checks the source
+and declared tool, and MCP checks the private token, active request, declaration
+and arguments. Calls still return to the client for execution; results are replayed
+in a new request, without waiting in or resuming the original session.
 
 agy reaches `--ide-mcp-port` by running `nc 127.0.0.1 <port>`. The plugin puts
 a private `nc` first on agy's PATH, which connects that line to the plugin's own
 MCP server. The control port listens on loopback only, with a token per process.
 
-- This rests on how agy dials, not on an interface agy promises. It was checked
-  on 1.4.12 and 1.5.0. On an agy older than 1.4.12 the plugin refuses the session
-  and says to update.
+- This rests on how agy dials, not on an interface agy promises. Historical checks
+  used 1.4.12 and 1.5.0; current generation still requires **1.5.19**, so those
+  historical versions cannot bypass the new hook requirement.
 - The private `nc` applies only to the agy processes the plugin starts, but for
   those it stands in for every `nc` agy runs.
 - Every client tool is listed with `_meta: {"antigravity/alwaysLoad": true}`.
@@ -106,19 +128,20 @@ MCP server. The control port listens on loopback only, with a token per process.
   within the byte budget.
 - **Streaming with thought summaries**: summaries come back as `thinking` blocks.
   Set `AGY_BRIDGE_THINKING=0` to turn them off.
-- **Image input**: inline base64 PNG, JPEG, GIF and WebP. This needs agy 1.5.0 or
-  newer, because the ACP server has to advertise image support. An image a tool
+- **Image input**: inline base64 PNG, JPEG, GIF and WebP. All generation requires
+  agy 1.5.19 or newer, and the ACP server must advertise image support. An image a tool
   returns (a screenshot from `read`) goes to agy as a prompt image too: over MCP,
   agy would save it to a file the model can't open.
 - **Tool calls**: batched and consecutive calls are supported. The client runs
   the tools, and results are replayed in the history of a later request; the
   plugin does not wait for tool results in the original agy process.
-- **Isolation**: text-only generation uses the default agent with a temporary
-  `PreToolUse` hook denying all tool execution (see above). The tool bridge uses
-  a temporary dedicated agent without inherited MCP or customizations. Permission
-  requests for agy's own tools are refused; declared client tools on `ide-tools`
-  are allowed once and run in the client under its permissions. Both paths keep
-  the existing customization-isolation flags.
+- **Isolation**: all generation uses the default agent. Tool-free requests deny
+  all calls; tool requests allow only the private bridge prefix and retain ACP/MCP
+  per-tool checks. Independent folders when available, workspace rules, skill exclusions and the
+  existing isolation flags reduce outside customization influence. There is no
+  new switch to allow native tools or skip permissions. Actual tools still run in
+  the client under its own permissions. Skill lists may change with the CLI; the
+  exclusion list is not a permanent guarantee for every future bundled skill.
 - **Assistant prefill**: requests that end with a text-only assistant message
   (SillyTavern presets, "continue"/"impersonate", bot frameworks) are served
   instead of rejected. See "Assistant prefill" below.
@@ -156,14 +179,15 @@ prefill run; the models a client gets remain agy's decision.
   folder is on the /config volume, so it survives a restart. An agy you
   installed yourself comes first. Signing in from Magpie
   needs agy 1.5.0 or later (`agy acp --login`); with an older one, run `agy` in
-  a terminal once to sign in. Dedicated-agent text and tool calls were verified
-  on 1.4.12 and 1.5.0; default-agent text generation requires 1.5.19 or later.
-  Image input also needs the CLI to advertise image capability (available since 1.5.0).
+  a terminal once to sign in. All current generation (text, images or client tools)
+  requires an identifiable **1.5.19 or later**. Image input also needs advertised
+  image capability; historical custom-agent checks on 1.4.12/1.5.0 do not make
+  those versions supported for current generation.
 - A Magpie build with OpenCode-style provider plugin support. Usage reporting was
   verified on Magpie 0.1.1599.
-- agy older than 1.4.12 is refused for sessions (see "Tool bridge"), and older
-  than 1.1.11 for usage queries too, because those builds can treat `/usage` as
-  an ordinary model prompt.
+- Generation requires 1.5.19. Model discovery keeps its separate historical
+  1.4.12 minimum; sign-in requirements are unchanged. Quota still requires a
+  verified 1.1.11 or later so `/usage` cannot become a model prompt.
 - **Auto-update**: the agy processes the plugin starts get
   `AGY_CLI_DISABLE_AUTO_UPDATE=true` by default, so concurrent request processes
   don't update one binary under each other. agy runs you start yourself are not
@@ -239,9 +263,9 @@ After installing, sign in from Magpie; no terminal needed.
 
 - **macOS and Linux**: supported.
 - **Native Windows**: supported for `.exe`, `.cmd` and `.bat` lookup and launch,
-  silent background update checks, and `magpie quota`. So far only the command
-  construction has unit tests; end-to-end runs on real Windows hardware are still
-  pending.
+  silent background update checks, and `magpie quota`. Command construction, native
+  `cmd` gate execution and temporary-directory/metering simulations are covered;
+  end-to-end testing with real agy and an account is still pending.
 
 ## Usage quota
 
@@ -250,43 +274,56 @@ magpie quota agy-cli --json
 magpie quota refresh agy-cli --json
 ```
 
-The numbers come from agy's own `/usage` report for whichever account is signed
-in to the CLI, broken down by model group. The plugin never writes Google tokens
-or sends them anywhere but Google; it always reports the account agy is signed in to. A window with no
-measurable data shows "Limits not available" rather than a fake 0% or 100%.
+Quota comes only from `agy -p /usage --output-format json --agent magpie-usage`,
+for the current account. Windows are display-only and do not change model routing.
+The plugin does not call Google's internal quota APIs, renew OAuth tokens, or add
+email lookups. Unknown quota is never presented as a fake 0% or 100%. Generation
+token accounting is unchanged.
 
-Where Antigravity isn't offered, agy refuses `/usage` on its eligibility check
-("not currently available in your location") even though the quota read it
-made had its answer. The plugin then makes that read itself, the way agy makes
-it: with agy's stored sign-in it asks Google's Code Assist server
-(`loadCodeAssist`, then `retrieveUserQuotaSummary`) with agy's own User-Agent.
-An access token about to end is renewed in memory and never stored. If that
-read fails too, the account shows agy's refusal and no numbers.
+The whole query, including version checking, has **45 seconds** by default
+(`AGY_BRIDGE_USAGE_TIMEOUT_MS`, capped at 120 seconds). A caller waits about
+**17 seconds**, then sees that agy is still reading while the same background
+query continues to its deadline. A successful result completed without a waiter
+is kept for **3 minutes** and consumed once, not used as a regular success cache.
+Account, credential or CLI changes invalidate old work/results. Successful version
+checks are reused by binary real path, size and modification time until it changes.
 
-A renewable token nearing expiry also selects this direct quota path instead of
-agy print, avoiding a possible browser sign-in. `invalid_grant` is an authentication
-failure; renewal does not write credentials or change generation authentication.
-Failure backoff is tied to credentials and the agy path. A missing CLI is not held
-in long backoff, so the next query can retry after installation. Post-integration
-verification of these usage changes is tracked in [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md).
+No background agy is started when no sign-in is stored, an unrenewable sign-in has
+expired, or agy explicitly rejected that credential. A token with a known expiry
+less than two minutes away also prevents a new quota query: renewable credentials
+(including expired ones) wait for agy to renew them in the next normal chat; those
+without a refresh token require sign-in again. Waiting for renewal is not a sign-out;
+the plugin returns empty windows and an explanation, not a guarantee that the host
+preserves the previous numbers. Browser-launch guards remain, but cannot guarantee
+blocking every system sign-in mechanism, which is why near-expiry queries are avoided.
 
-A signed-out agy opens Google's sign-in page in the browser when it runs, so
-before running agy for usage or the model list, the plugin looks at agy's stored
-sign-in in the system keychain (macOS) or Credential Manager (Windows) and only
-reads whether one is there and when it ends. With none, with one that has ended
-and can't be renewed, or with one agy already failed on, agy is not run: the
-account shows its sign-in has expired until you sign in again. Other failed
-usage reads wait 10 minutes before the next try, doubling up to 6 hours.
+Timeouts retry after **1 minute**, other ordinary failures after **10 minutes**;
+consecutive failures double up to 6 hours and success clears the backoff. Timeouts,
+slow startup and OAuth startup diagnostics are not authentication rejection. A missing
+CLI has no long backoff and can be retried after installation.
+
+With the app gateway enabled, quota uses a gateway-free config folder instead of
+accepting empty `groups`. File sign-in folders stay linked; Windows directories use
+junctions, while ordinary-file copy fallback is not live sharing. Only the private
+config omits `gateway/models`; the user's original `.gemini/config/config.json`
+is not changed. File sign-in and step-record sharing still need manual integration.
+
+When print mode refuses quota for eligibility or region, the reason is shown without
+a direct-API fallback. This sync does not add the temporary TUI fallback, which is
+also unsupported on Windows: some accounts may generate successfully but show no
+quota. Using the CLI is not an account-safety guarantee. See
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for validation scope and pending checks.
 
 ## Environment variables
 
 | Name | Default value | What it does |
 |---|---|---|
 | `AGY_PATH` | PATH lookup | Path to the agy executable |
+| `AGY_BRIDGE_GEMINI_DIR` | tries the bridge's independent folder | Names a folder; `default` keeps default-folder sign-in, using a gateway-free mirror when the gateway is on and the directory flag is supported. Generation falls back when unavailable, as upstream does. Managed account homes are not overridden |
 | `AGY_BRIDGE_MAX_PROCS` | 16 | Maximum concurrent per-request agy processes |
 | `AGY_BRIDGE_THINKING` | on | Set to `0` to stop forwarding thought summaries |
 | `AGY_BRIDGE_EFFORT` | unset | Force a thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
-| `AGY_BRIDGE_MINIMAL_AGENT` | off | Set to `1` to drop agy's own prompt components; see "Minimal agent" below |
+| `AGY_BRIDGE_MINIMAL_AGENT` | deprecated | `1` warns once; no agent change or removal of system components. Unset it |
 | `AGY_BRIDGE_SYSTEM_APPEND` | off | Set to `1` to append the client's system prompt to agy's own instead of putting it in the first prompt; see below |
 | `AGY_BRIDGE_IDLE_MS` | 600000 | How long a process may sit idle before it is reclaimed |
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | State file path |
@@ -296,7 +333,7 @@ usage reads wait 10 minutes before the next try, doubling up to 6 hours.
 | `AGY_BRIDGE_TELEMETRY` | telemetry disabled when help supports it | Adds `--disable-telemetry` when supported; set to `1` to restore upstream diagnostic telemetry |
 | `AGY_BRIDGE_EVENTS` | on | Set to `0` to disable bridge event logs, including request-end summaries |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte budget for the replayed history prompt |
-| `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | Total time budget for a usage query, capped at 18000 |
+| `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 45000 | Total quota budget in ms including version checking, capped at 120000; callers wait about 17 seconds before the query continues in the background |
 | `AGY_BRIDGE_STORED_SIGNIN` | unset | `skip` stops the plugin from reading agy's stored sign-in |
 | `AGY_BRIDGE_MCP_TRACE` | unset | Writes MCP channel traffic to the given file; for debugging only |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | `true` for the plugin's agy processes | agy's own variable. When you set it, agy gets your value; see "Requirements" |
@@ -329,7 +366,7 @@ usage reads wait 10 minutes before the next try, doubling up to 6 hours.
 The API protocol is unchanged. See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for sync
 choices, reported test results and pending acceptance checks.
 
-## Minimal agent (`AGY_BRIDGE_MINIMAL_AGENT=1`)
+## System prompts and the deprecated minimal agent
 
 By default agy runs every request with its own system prompt, and the
 client's system prompt goes as `<external_system_instructions>` at the start
@@ -363,15 +400,12 @@ paths…") goes reworded with the same meaning, as the Antigravity provider
 sends it: word for word, it got most `gemini-4-argon` answers fast, without
 thinking and shallow (#1028).
 
-Set to `1`, the temporary agent carries `excludeDefaultComponents: true`. The
-request that goes upstream then has none of agy's own system prompt, only
-the plugin's one-line tool note and the client's system prompt (sent in one
-of the two ways above). The original author measured about 8,400 input
-tokens per model call with agy's prompt and about 500 without. The cost is
-that upstream no longer sees agy's own request shape, which is why it is
-off unless you turn it on. When enabled, even requests without tools retain
-`--agent magpie-bridge` and the original `tools: []` isolation rather than using
-the default-agent hook path.
+`AGY_BRIDGE_MINIMAL_AGENT=1` formerly put `excludeDefaultComponents: true` on a
+custom agent. All generation now uses the default agent, so the variable has no
+effect beyond one warning per process (even with `AGY_BRIDGE_EVENTS=0`). Default
+system components remain; users of the former switch may see different input cost
+or behavior. Unset it. There is no hidden custom-agent fallback, and this migration
+does not promise a fixed quota discount.
 
 ## Troubleshooting
 
@@ -388,12 +422,15 @@ the default-agent hook path.
   then /logout and /login); use a personal Google account (@gmail.com) rather
   than a Workspace one; unset `AGY_ADC_AUTH` if it is set; turn off a VPN or
   proxy that puts you in a region Antigravity isn't offered in.
-- **HTTP 503**: all concurrent process slots are occupied. Raise
-  `AGY_BRIDGE_MAX_PROCS` and the Providers page Concurrency, or reduce simultaneous requests.
+- **HTTP 503**: read the error first. For occupied process slots, raise
+  `AGY_BRIDGE_MAX_PROCS` and the Providers page Concurrency, or reduce concurrency.
+  Unavailable generation directories now use upstream's compatible fallback and do
+  not alone return 503. Tool-gate installation failures still block generation;
+  do not remove the gate to make a request start.
 - **Usage shows "Limits not available" or a version error**: that window has no
   measurable data. For a version error, upgrade agy to 1.1.11 or later.
 - **Image requests return HTTP 400**: the running agy does not advertise image
-  support (1.5.0 or later is needed). Only inline base64 is accepted; image URLs
+  support (generation also requires 1.5.19 or later). Only inline base64 is accepted; image URLs
   and binary documents such as PDFs are rejected.
 - **A reply contains "Agent execution terminated due to error."**: that is agy's
   in-band error marker. The plugin reads the real cause from agy's log and ends
@@ -422,12 +459,15 @@ bun scripts/check.mjs agy-cli
 The tests run the full ACP and MCP path against a fake agy (an ACP stdio server
 under `test/`), so they never start the real agy and use no quota.
 
-Simulated regression results on 2026-11-21: output-reliability passed 17,
-lifecycle passed 19, catalog passed 41, and cloak passed 8. Usage passed 37 with
-three simulated Windows-only cases skipped. See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)
-for commands and acceptance boundaries. Three older usage-settlement tool scripts
-still assume removed same-session continuation; the entire historical suite is
-not claimed to pass. Real proxy disconnects and account flows need manual testing.
+This round's simulated regressions (2026-11-30, including the directory compatibility fix):
+default-agent/bridge passed 52, tool-gate passed 33, catalog passed 50, and usage passed 78 with three
+POSIX-hosted Windows simulation cases skipped. The gate was actually executed
+under native cmd and Git Bash on this machine; that does not prove real agy loads
+or obeys the hook. See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for other targeted
+regressions, commands and boundaries. The package-wide aggregator was not run;
+older smoke and some tool-continuation scripts still assume the former agent or
+same-session behavior. The entire historical suite is not claimed to pass.
+Real CLI, proxy disconnects and account flows still need manual testing.
 
 ## License
 

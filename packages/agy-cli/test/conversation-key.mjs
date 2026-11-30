@@ -502,8 +502,7 @@ test("cancellation during ACP startup releases resources without sending a promp
       await new Promise((resolve) => setImmediate(resolve))
     }
     controller.abort(new Error("cancel during startup"))
-    const response = await pending
-    assert.ok((await response.text()).includes("cancel during startup"))
+    await assert.rejects(pending, /cancel during startup/)
     assert.equal(promptEntries(kit).length, 0)
     assert.equal(kit.module.__agyTestPool.size, 0)
     assert.equal(kit.module.__agyTestAllProcs.size, 0)
@@ -525,8 +524,7 @@ test("cancellation stops waiting for capacity without spawning another process",
       const pending = kit.request(baseBody(), { signal: controller.signal })
       await waited
       controller.abort(new Error("cancel capacity wait"))
-      const response = await pending
-      assert.ok((await response.text()).includes("cancel capacity wait"))
+      await assert.rejects(pending, /cancel capacity wait/)
       assert.equal(kit.acpSpawns.length, 0)
       assert.equal(kit.module.__agyTestPool.size, 0)
       assert.equal(procs.has(exiting), true, "another process's cleanup must not be cancelled")

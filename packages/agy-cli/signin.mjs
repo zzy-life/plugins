@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
+import os from "node:os"
 import { currentHome, tokenFile } from "./account.mjs"
 
 // What agy's own sign-in looks like on this computer, read without running
@@ -135,6 +136,23 @@ async function readStoredValue({ platform = process.platform, exec = run, env = 
   if (env.AGY_BRIDGE_STORED_SIGNIN === "skip") return { state: "unknown" }
   // agy signs in with these instead of a stored Google sign-in
   if (ENV_SIGN_INS.some((name) => env[name])) return { state: "unknown" }
+  // SSH and no-keyring platforms use agy's normal token file too. Read only
+  // its fingerprint/expiry so a default-home account change invalidates usage.
+  if (env.SSH_CONNECTION || !["darwin", "win32"].includes(platform)) {
+    let own = env.HOME
+    if (platform === "win32") own = env.USERPROFILE || own
+    if (!own && env === process.env) own = os.homedir()
+    if (own) {
+      try {
+        return { raw: await fs.promises.readFile(tokenFile(own), "utf8") }
+      } catch (error) {
+        // SSH uses file storage, so ENOENT is conclusive; read failures aren't.
+        if (env.SSH_CONNECTION && error?.code === "ENOENT") return { state: "missing" }
+      }
+    }
+    // Non-SSH Linux may still use D-Bus credentials when no token file exists.
+    return { state: "unknown" }
+  }
   if (platform === "darwin") {
     const r = await exec("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", USER, "-w"])
     // 44: errSecItemNotFound
@@ -159,21 +177,6 @@ async function readStoredValue({ platform = process.platform, exec = run, env = 
 export async function readStoredSignIn({ now = Date.now(), ...opts } = {}) {
   const v = await readStoredValue(opts)
   return "raw" in v ? parseStored(v.raw, now) : v
-}
-
-// storedToken is agy's stored sign-in itself for the current account
-// ({ token: { access_token, refresh_token, expiry }, auth_method, … }), or
-// null when there is none or it can't be read. Only usage.mjs's direct
-// quota read uses it, and it never writes it back: agy owns the sign-in.
-export async function storedToken(opts) {
-  try {
-    const v = await readStoredValue(opts)
-    if (!("raw" in v)) return null
-    const stored = decodeStored(v.raw)
-    return stored?.token && typeof stored.token === "object" ? stored : null
-  } catch {
-    return null
-  }
 }
 
 // storedEmail is the Google account agy is signed in to on this computer,

@@ -220,6 +220,8 @@ class FakeAgy {
     this.sessionId = null
     this.buffer = ""
     this.cancelWaiters = []
+    this.requests = new Map()
+    this.requestSerial = 0
     this.cancelPending = false
     child.onStdin = (chunk) => this.onStdin(chunk)
     child.onKill = () => {
@@ -236,7 +238,13 @@ class FakeAgy {
       this.buffer = this.buffer.slice(newline + 1)
       if (!line.trim()) continue
       const message = JSON.parse(line)
-      if (typeof message.method === "string") this.onMessage(message)
+      if (typeof message.method === "string") {
+        this.onMessage(message)
+      } else {
+        const resolve = this.requests.get(message.id)
+        this.requests.delete(message.id)
+        resolve?.(message)
+      }
     }
   }
 
@@ -256,7 +264,7 @@ class FakeAgy {
         this.respond(id, {
           protocolVersion: 1,
           agentInfo: { name: "fake-agy", version: this.kit.agentVersion },
-          agentCapabilities: this.kit.sessionResume ? { sessionCapabilities: { resume: {} } } : {},
+          agentCapabilities: this.kit.agentCapabilities ?? (this.kit.sessionResume ? { sessionCapabilities: { resume: {} } } : {}),
         })
       }
       // agy's own start: spawn to initialize is ~0.25s warm, ~1s cold on Linux
@@ -334,6 +342,15 @@ class FakeAgy {
       prompt: params.prompt,
       sessionId: this.sessionId,
       get cancelPending() { return self.cancelPending },
+      // Requests travel over ACP stdio; control calls still pass the real token boundary.
+      request(method, params) {
+        const id = `fake-request-${++self.requestSerial}`
+        return new Promise(resolve => {
+          self.requests.set(id, resolve)
+          self.send({ id, method, params })
+        })
+      },
+      control(message) { return self.control(message) },
       update(u) { self.update(u) },
       async text(text) { self.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }); await tick() },
       async thought(text) { self.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } }); await tick() },
@@ -450,7 +467,9 @@ export async function createBridgeKit(options = {}) {
     initializeDelayMs: options.initializeDelayMs ?? 0,
     initialized: 0,
     sessionResume: options.sessionResume ?? false,
-    agentVersion: options.agentVersion ?? "1.5.19",
+    agentVersion: Object.hasOwn(options, "agentVersion") ? options.agentVersion : "1.5.19",
+    agentCapabilities: options.agentCapabilities,
+    stderr: [],
     setModels: [],
     acpLog: [],
     controlHandler: null,
@@ -480,6 +499,7 @@ export async function createBridgeKit(options = {}) {
   const fakeProcess = new Proxy(process, {
     get(target, property) {
       if (property === "env") return kit.env
+      if (property === "stderr" && options.captureStderr) return { write: data => { kit.stderr.push(String(data)); return true } }
       // Windows paths (nc.exe, taskkill) run on any test machine.
       if (property === "platform" && options.platform) return options.platform
       if (property === "execPath" && options.execPath) return options.execPath
@@ -495,7 +515,8 @@ export async function createBridgeKit(options = {}) {
       kit.helpSpawns.push({ file, args })
       const child = new FakeChild(kit, file, args)
       setImmediate(() => {
-        if (options.acpHelp) child.stderr.emit("data", options.acpHelp)
+        const help = options.acpHelp ?? "--gemini-dir\n--include-default-customizations\n"
+        if (help) child.stderr.emit("data", help)
         child.finish(0)
       })
       return child
@@ -589,6 +610,10 @@ export async function createBridgeKit(options = {}) {
     else if (key === "./install.mjs") module = sourceModule(INSTALL_FILE, "", installUrl)
     else if (key === "./account.mjs") module = sourceModule(ACCOUNT_FILE, "", accountUrl)
     else if (key === "./import.mjs") module = sourceModule(IMPORT_FILE, "", importUrl)
+    else if (key === "./gateway-free.mjs" || key === "./default-agent.mjs") {
+      const file = path.join(REPO_DIR, key.slice(2))
+      module = sourceModule(file, "", pathToFileURL(file).href)
+    }
     else if (key.startsWith("node:")) module = builtinModule(key, overrides[key])
     else throw new Error(`testkit: 未登记的依赖 ${specifier}`)
     cache.set(key, module)

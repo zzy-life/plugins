@@ -7,8 +7,8 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
 **[English → README.en.md](README.en.md)** ｜ 来源、版权与迁移说明见 [NOTICE.md](NOTICE.md)
 
 本轮与 `magpie-community/plugins` 的选择性同步、未移植项及验收状态见
-[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)（调研 2026-11-20，维护 2026-11-21）。这不是整包升级；
-现有 cloak、同义词与提示词改写/投递、429 判定及 agent/MCP 防御均保留。
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)（本轮调研 2026-11-29，维护 2026-11-30）。这不是整包升级；
+现有 cloak、同义词与提示词改写/投递、429 判定及 MCP 权限边界均保留。生成统一使用默认 agent 与工具门禁。
 
 ## 这是什么
 
@@ -17,8 +17,8 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
 流式响应。
 
 - 底层是真正的 agy CLI，走它自带的 ACP 通道。ACP 握手里的 `clientInfo` 是本插件自己的
-  包名和版本（`opencode-agy-cli-auth`），不冒充 Zed 或其它编辑器。插件直接请求 Google
-  接口仅用于额度查询：地区拒绝回退，或可续期令牌临近过期时避免启动可能弹登录的 CLI（见「额度」）。
+  包名和版本（`opencode-agy-cli-auth`），不冒充 Zed 或其它编辑器。额度也只通过 agy 自己的
+  `/usage` 查询，插件不直接请求 Google 内部额度接口或代续期 OAuth（见「额度」）。
 - 客户端自己的工具（读写文件、执行命令等）通过 MCP 暴露给模型。插件将工具调用返回给
   客户端执行；客户端在后续请求中发送结果，插件在新 ACP 会话中以文本重放历史和结果。
 - 账号风险不由插件决定。Google 的使用政策变化时，插件无法替你保证账号不受限制。
@@ -37,7 +37,7 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
   插件在新会话中重放（见下文「工具桥接」）。
 - **额度**：本插件读 agy 自己的 `/usage` 报告；Antigravity ACP 读每次回复带的配额。
 
-## 纯生成请求（不传 `--agent`）
+## 默认 agent 与纯生成请求（不传 `--agent`）
 
 请求没有客户端工具（未提供 `tools`、`tools: []` 或 `tool_choice: none`）时，默认使用
 agy 自带的 agent：不传 `--agent`、不挂 MCP 工具桥。每个请求仍独立启动进程、新建 ACP 会话，
@@ -49,22 +49,34 @@ agy 自带的 agent：不传 `--agent`、不挂 MCP 工具桥。每个请求仍�
 **内置工具仍可能对模型可见，模型也可能尝试调用；这里禁止的是执行，不是隐藏工具声明。**
 这依赖 agy 正确加载并执行钩子，不是操作系统沙箱。
 
-此路径要求 agy **1.5.19 或更新版本**（已实测 ACP 钩子生效的版本，并非声称钩子首次引入的版本）。
-旧版或未报告可识别版本时，在 `session/new` 之前明确报错，不降级成没有拦截的默认 agent。
+**所有生成请求（包括带工具）要求 agy 1.5.19 或更新版本**。这是所参考上游验证钩子行为的版本，
+本轮仅做模拟验证，不声称已实测真实 CLI。旧版、未知或缺失版本在 `session/new` 之前明确报错并清理进程。
 现有系统提示词改写、同义转换和历史投递方式不变，调用方无需修改请求或增加参数。
-显式设置 `AGY_BRIDGE_MINIMAL_AGENT=1` 时，仍使用下文的专用 agent 路径，即使没有客户端工具。
+`AGY_BRIDGE_MINIMAL_AGENT=1` 已弃用，仅进程级警告一次，不再切换 agent 或移除默认系统组件。
+
+每个生成工作区写入 `AGENTS.md`、门禁和 bundled skills 排除清单，不加载调用方目录的 `--add-dir`；
+客户端工具的实际目录仍通过原有说明投递，保留已有自定义项隔离参数。
+生成目录按上游兼容逻辑选择：默认尝试桥的独立目录；默认 HOME 有文件登录且未指定目录，或显式设置
+`AGY_BRIDGE_GEMINI_DIR=default` 时，继续使用原 `.gemini`。该路径若开启桌面网关且 CLI 支持目录参数，
+则使用无网关链接镜像，保留文件凭据及续期，只在配置副本中删除 `gateway/models`。
+CLI 不支持 `--gemini-dir` 或目录准备失败时，不传目录参数，回退 CLI 默认目录，不再仅因此返回 503。
+插件管理的独立账号 HOME 仍使用自己的文件登录；显式自定义目录不自动迁入原账号的凭据。
+这些回退不会省略工作区规则、skills 排除或工具门禁，但可能加载原目录的全局自定义项，不能声称已完全隔离。
+目录选择与门禁不是操作系统沙箱，真实 CLI 的规则加载与 hook 行为仍需人工验证。
 
 ## 工具桥接
 
-请求提供可用客户端工具时，保留临时 `magpie-bridge` agent（`tools: []`、`inheritMcp: false`、
-`inheritCustomizations: false`），通过 `--agent magpie-bridge` 启动。
+请求提供可用客户端工具时，也使用默认 agent，不传 `--agent`、不创建 `magpie-bridge/agent.md`。
+保留私有 MCP 桥，`PreToolUse` 仅放行固定来源前缀 `mcp_ide-tools_*`，其他原生工具和 MCP 一律拒绝。
+前缀匹配不是任意工具授权：ACP 权限仍检查来源与已声明工具，MCP 仍检查私有令牌、活动请求、工具声明和参数。
+工具调用继续返回客户端执行，结果在下一次独立请求中重放，不恢复原会话等待或续接。
 
 agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy 的 PATH 最前面放一个
 私有的 `nc`，它把这条连接接到插件自己的 MCP 服务上；控制端口只监听本机回环地址，每个进程
 有自己的令牌。
 
-- 这依赖 agy 拨号的方式，不是 agy 公开承诺的接口，已在 1.4.12 和 1.5.0 上验证。agy 低于
-  1.4.12 时，插件会直接报错并提示升级。
+- 这依赖 agy 拨号的方式，不是 agy 公开承诺的接口，历史上在 1.4.12 和 1.5.0 上验证过。
+  当前所有生成仍必须满足新的 **1.5.19** 门槛，不能用这些历史版本绕过门禁要求。
 - 这个 `nc` 只对插件启动的 agy 进程生效，但对这些进程来说，它替换了 agy 运行的所有 `nc`。
 - 客户端的每个工具都带 `_meta: {"antigravity/alwaysLoad": true}` 列出。不带的话，agy 会把较大的工具改为按需加载，不放进模型的函数列表，模型就用不到它们（#989）。
 - agy 可能对桥接工具调用执行自己的安全检查（`sir_flash_lite`），这会增加延迟。插件不会把工具改成 agy 内置工具的名字来绕过检查（#1193）。同一批到达的工具调用可以在同一响应中返回；结果由客户端在后续请求中提供。
@@ -77,15 +89,15 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   问到之前只列 Gemini。上次 agy 列出并开放的模型存在会话状态文件旁边的 `models.json`，
   重启后先列它，同时再问一次 agy。后续请求可以切换模型和思考等级，并在字节预算内重放历史。
 - **流式输出与思考摘要**：思考摘要以 `thinking` 块返回，设置 `AGY_BRIDGE_THINKING=0` 可关闭。
-- **图片输入**：支持内联 base64 的 PNG、JPEG、GIF、WebP。需要 agy 1.5.0 或更新版本，
-  因为图片能力要由 ACP 服务端声明。工具返回的图片（如 `read` 读到的截图）也作为提示里的
+- **图片输入**：支持内联 base64 的 PNG、JPEG、GIF、WebP。当前所有生成仍要求 agy 1.5.19
+  或更新版本，且 ACP 服务端须声明图片能力。工具返回的图片（如 `read` 读到的截图）也作为提示里的
   图片交给 agy：走 MCP 的话，agy 会把它存成文件，模型看不到。
 - **工具调用**：支持批量和连续调用。工具由客户端执行，结果通过后续请求携带的历史重放；
   插件不会在原 agy 进程中等待工具结果。
-- **隔离运行**：无工具的纯生成请求使用默认 agent，由临时 `PreToolUse` 钩子拒绝所有工具
-  执行（见上文）。工具桥接路径使用临时专用 agent，不继承全局 MCP 与自定义项；agy 为它自己的
-  工具发起的权限请求一律拒绝，客户端声明的 `ide-tools` 工具请求放行一次，实际操作由客户端
-  在自己的权限控制下执行。两条路径都保留现有自定义项隔离参数。
+- **隔离运行**：所有生成使用默认 agent；无工具全拒绝，有工具仅允许私有桥前缀，并保留 ACP/MCP
+  逐工具检查。可用时的独立目录、工作区规则、skills 排除及现有隔离参数共同减少外部自定义项影响；
+  不新增允许 agy 本机工具执行或跳过权限的开关。实际工具操作仍由客户端在自己的权限控制下执行。
+  skills 清单会随 CLI 变化，并非对所有未来内置技能的永久保证。
 - **助手预填**：以 assistant 结尾的预填请求（SillyTavern 预设、继续写、bot 框架）不再
   400 拒绝：预填留在本轮并渲染为续写载体，见下文「助手预填」。
 - **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口，仅作展示，额度耗尽时不会自动拦截请求。
@@ -113,11 +125,11 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   校验 sha512，放在数据目录里（`$XDG_DATA_HOME/magpie-agy-cli/agy`，没设时是
   `~/.local/share/magpie-agy-cli/agy`；Windows 是 `%LOCALAPPDATA%\magpie-agy-cli\agy.exe`）。
   容器的数据目录在 /config 卷里，重启后还在。你自己装的 agy 优先。在 Magpie 里登录需要 1.5.0 起的 agy（`agy acp --login`）；更早的版本请先在终端运行一次 `agy` 登录。
-  专用 agent 的文本与工具调用已在 1.4.12 和 1.5.0 上验证；默认 agent 的纯生成路径需要
-  1.5.19 或更新版本。图片输入还要求 CLI 声明图片能力（1.5.0 起）。
+  当前所有生成（纯文本、图片或客户端工具）均要求可识别的 **1.5.19 或更新版本**。
+  图片输入另需 CLI 声明图片能力；历史专用 agent 的 1.4.12/1.5.0 验证不代表当前生成支持这些版本。
 - 支持 OpenCode 风格 provider 插件的 Magpie。额度查询已在 Magpie 0.1.1599 上验证。
-- agy 版本低于 1.4.12 时，会话会被拒绝（见「工具桥接」）；低于 1.1.11 时，额度查询也会被
-  拒绝，以免旧版本把 `/usage` 当成模型提示词。
+- 生成最低版本为 1.5.19，模型目录探测保留独立的历史门槛 1.4.12；登录要求未随本轮提高。
+  额度查询仍要求可验证的 1.1.11 或更新版本，以免旧版本把 `/usage` 当成模型提示词。
 - **自动更新**：插件启动的 agy 进程默认带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，免得并发请求的
   多个进程同时更新同一个可执行文件。你自己在终端里运行的 agy 不受影响，照常更新。你自己设置了
   `AGY_CLI_DISABLE_AUTO_UPDATE`（包括设为 `false`）时，插件原样使用你的值。只通过本插件使用
@@ -173,7 +185,8 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
 
 - **macOS、Linux**：支持。
 - **原生 Windows**：支持 `.exe`、`.cmd`、`.bat` 的查找与启动，后台更新检查不弹控制台窗口，
-  并支持 `magpie quota`。目前只有命令构造的单元测试，尚未在 Windows 实机完成端到端验证。
+  并支持 `magpie quota`。已有命令构造、原生 `cmd` 门禁与临时目录/计量模拟测试；
+  尚未用真实 agy 与账号完成 Windows 端到端验证。
 
 ## 额度
 
@@ -182,35 +195,41 @@ magpie quota agy-cli --json
 magpie quota refresh agy-cli --json
 ```
 
-额度数据来自 agy 自己的 `/usage` 报告，显示的是当前 agy 登录账号的订阅窗口，按模型组
-分别列出。插件不写 Google 令牌，也只把它发往 Google，查询的始终是 agy 当前登录的账号。没有可测量数据的窗口会显示
-"Limits not available"，而不是 0% 或 100%。
+额度只来自 `agy -p /usage --output-format json --agent magpie-usage`，按当前账号显示订阅窗口，
+仅作展示，不影响模型路由。插件不直接访问 Google 内部额度接口、不代续期 OAuth，也不新增邮箱查询。
+没有可测量数据时显示 "Limits not available"，不伪造 0% 或 100%。生成 token 计量口径不变。
 
-在 Antigravity 未开放的地区，agy 会在资格检查时拒绝 `/usage`（"not currently available in
-your location"），尽管它自己查的额度已经拿到了。这时插件按 agy 的方式自己查：用 agy 存的登录，
-以 agy 的 User-Agent 依次请求 Google Code Assist 的 `loadCodeAssist` 和
-`retrieveUserQuotaSummary`。快到期的访问令牌只在内存里续期，不写回。这次查询也失败时，账号显示
-agy 的拒绝原因，不显示数字。
+查询总预算默认 **45 秒**（`AGY_BRIDGE_USAGE_TIMEOUT_MS`，最高 120 秒），包含版本检查。
+一次调用约等 **17 秒**，之后返回“agy 仍在读取”，后台查询继续到自己的截止时间；刷新共享同一查询。
+无人等待时完成的成功结果最多保留 **3 分钟**、只消费一次，不是长期成功缓存。账号、凭据或 CLI 改变
+会使旧查询/晚到结果失效；成功版本检查按二进制真实路径、大小和修改时间复用，更新后重新检查。
 
-可续期令牌临近过期时，额度查询也会直接走上述接口，避免启动可能打开登录页的 agy print。
-`invalid_grant` 作为认证失败处理；续期不写凭据，不改变生成请求的认证路径。
-失败退避绑定凭据和 agy 路径；未找到 CLI 时不长期退避，安装后下次查询即可重试。
-这些用量增量改动的集成后验证状态见 [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。
+未登录、不可续期的登录已过期、或 agy 明确拒绝这份凭据时，不在后台启动 agy。已知 access token
+距到期不足两分钟时也不新开额度查询：可续期的（包括已过期）提示等待下次正常对话由 agy 自己续期；
+不可续期的提示重新登录。待续期不代表退出登录；插件返回空窗口和说明，不承诺宿主一定保留上次额度数字。保留浏览器启动阻断，
+但它不是对所有系统登录方式的绝对保证，所以临期时直接避免新查询。
 
-未登录的 agy 一运行就会在浏览器里打开 Google 登录页，所以插件在为额度或模型列表运行 agy 之前，
-先看系统钥匙串（macOS）或凭据管理器（Windows）里 agy 存的登录，只读有没有、何时到期。没有登录、
-登录已过期且无法续期、或 agy 已在这份登录上失败过时，不运行 agy，账号显示登录已过期，直到重新登录。
-其他失败的额度查询等 10 分钟再试，每次翻倍，最长 6 小时。
+查询超时首次等 **1 分钟**再试，其他普通失败首次 **10 分钟**；连续失败翻倍，最长 6 小时，成功后清除。
+超时、慢启动和启动诊断中的 OAuth 字样不会被当作认证失效。CLI 缺失不长期退避，安装后下次可重试。
+
+网关开启时，额度使用不带网关的配置目录，避免读到空 `groups`。文件登录目录通过链接共享，Windows
+目录使用 junction；无法创建普通文件链接时复制的文件不实时同步。只清理隔离副本里的 `gateway/models`，
+不修改用户原 `.gemini/config/config.json`，文件登录与 step 记录目录仍需人工联调确认。
+
+打印模式因地区/资格拒绝而拿不到额度时，明确显示原因，不再直连兜底。本轮不引入临时 TUI 回退，
+**Windows 也不支持上游那条 TUI 路径**：部分账号可能仍能正常生成，但无法显示额度。走 CLI 也不等于
+账号绝对安全。验证范围及未实测项见 [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。
 
 ## 环境变量
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `AGY_PATH` | 按 PATH 查找 | 指定 agy 可执行文件 |
+| `AGY_BRIDGE_GEMINI_DIR` | 默认尝试桥的独立目录 | 可指定目录；`default` 保留默认目录登录，网关开启且支持目录参数时改用无网关镜像；目录不可用时生成按上游回退，独立账号 HOME 不受此项覆盖 |
 | `AGY_BRIDGE_MAX_PROCS` | 16 | 同时运行的请求独立 agy 进程上限 |
 | `AGY_BRIDGE_THINKING` | 开启 | 设为 `0` 关闭思考摘要 |
 | `AGY_BRIDGE_EFFORT` | 未设置 | 强制思考等级：`minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
-| `AGY_BRIDGE_MINIMAL_AGENT` | 关闭 | 设为 `1` 去掉 agy 自带的提示组件，见下文「精简 agent」 |
+| `AGY_BRIDGE_MINIMAL_AGENT` | 已弃用 | `1` 仅警告一次，不再改变 agent 或移除系统组件；建议删除该变量 |
 | `AGY_BRIDGE_SYSTEM_APPEND` | 关闭 | 设为 `1` 把客户端的系统提示词附加到 agy 自己的系统提示词后面，而不是放进第一条提示词，见下文 |
 | `AGY_BRIDGE_IDLE_MS` | 600000 | 进程空闲多久后回收 |
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | 状态文件路径 |
@@ -220,7 +239,7 @@ agy 的拒绝原因，不显示数字。
 | `AGY_BRIDGE_TELEMETRY` | 默认关闭遥测（help 支持时） | CLI 支持时添加 `--disable-telemetry`；设为 `1` 恢复上游诊断遥测 |
 | `AGY_BRIDGE_EVENTS` | 开启 | 设为 `0` 关闭桥接事件日志（含请求结束汇总） |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688（112 KiB） | 重放历史提示词的字节预算 |
-| `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 15000 | 额度查询的总时间预算，最高 18000 |
+| `AGY_BRIDGE_USAGE_TIMEOUT_MS` | 45000 | 额度查询总预算（毫秒，含版本检查），最高 120000；调用方约等 17 秒后可让查询继续后台运行 |
 | `AGY_BRIDGE_STORED_SIGNIN` | 未设置 | 设为 `skip` 时插件不读 agy 存的登录 |
 | `AGY_BRIDGE_MCP_TRACE` | 未设置 | 把 MCP 通道流量写入指定文件，仅用于排查 |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | 插件启动的 agy 设为 `true` | agy 自己的变量。你设置了就原样传给 agy，见「环境要求」 |
@@ -242,7 +261,7 @@ agy 的拒绝原因，不显示数字。
 
 API 协议不变。同步取舍、验证结果与待验收项见 [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。
 
-## 精简 agent（`AGY_BRIDGE_MINIMAL_AGENT=1`）
+## 系统提示词与已弃用的精简 agent
 
 默认情况下，agy 用它自己的系统提示词跑每个请求，客户端的系统提示词作为
 `<external_system_instructions>` 放在第一条提示词开头。Antigravity 对附加在 agy 系统提示词
@@ -261,12 +280,10 @@ agy 发出之前去掉计费那一行，其余几行换成同义的说法（"bui
 DeepSeek Harness 的 `@` 路径说明段（"Tokens prefixed with @ are paths…"）也和 Antigravity 提供商一样
 换成同义的说法再发：原文照发时 `gemini-4-argon` 大多很快答完、不思考、只走一步（#1028）。
 
-设为 `1` 后，临时 agent 带上 `excludeDefaultComponents: true`：发往上游的请求里不再有
-agy 自己的系统提示词，只剩插件的一行工具说明和客户端的系统提示词（同样以上面两种方式之一
-发送）。原作者实测每次模型调用的输入从约 8,400 token 降到约 500 token。代价是上游看到的
-不再是 agy 自己的请求形态，所以默认关闭，由你自行决定是否开启。
-开启后，即使请求没有工具，也保留 `--agent magpie-bridge` 与原有的 `tools: []` 隔离方式，
-不改走默认 agent 的钩子路径。
+`AGY_BRIDGE_MINIMAL_AGENT=1` 以前让专用 agent 写入 `excludeDefaultComponents: true`。
+现在所有生成统一使用默认 agent，该变量不再生效，只在进程内警告一次（`AGY_BRIDGE_EVENTS=0`
+也不关闭这条弃用警告）。默认系统组件会保留，原先启用该变量的用户可能看到输入开销或行为变化；
+建议删除该变量。不保留隐藏专用 agent 回退，也不承诺迁移能固定节省多少额度。
 
 ## 常见排查
 
@@ -278,11 +295,12 @@ agy 自己的系统提示词，只剩插件的一行工具说明和客户端的�
   不再拿静态目录冒充账号的型号。可以试：升级 agy 后重新登录（Magpie 里点 Sign in，或终端运行
   `agy` 后 /logout 再 /login）；用个人 Google 账号（@gmail.com）而不是 Workspace 账号；如设置了
   `AGY_ADC_AUTH` 就去掉；关掉把你放到 Antigravity 未开放地区的 VPN 或代理。
-- **HTTP 503**：并发进程槽位满。提高 `AGY_BRIDGE_MAX_PROCS` 和 Providers 页的 Concurrency，
-  或者减少同时进行的请求。
+- **HTTP 503**：先看错误说明。并发槽位满时，提高 `AGY_BRIDGE_MAX_PROCS` 和 Providers 页的
+  Concurrency，或减少并发。生成目录不可用时已按上游兼容回退，不再仅因此返回 503；
+  门禁安装失败仍会阻止生成，不能通过去掉门禁来启动。
 - **额度显示 "Limits not available" 或报版本错误**：该窗口没有可测量的数据；版本错误则
   把 agy 升级到 1.1.11 以上。
-- **图片请求返回 HTTP 400**：当前 agy 没有声明图片能力（需要 1.5.0 以上）。另外只接受
+- **图片请求返回 HTTP 400**：当前 agy 没有声明图片能力（生成同时要求 1.5.19 以上）。另外只接受
   内联 base64，URL 图片和 PDF 等二进制文档都会被拒绝。
 - **回复里出现 "Agent execution terminated due to error."**：这是 agy 的错误标记。插件会
   从 agy 的日志中取出真实原因，并以错误结束本轮，不会当作正常回复输出。agy 1.5.8 的
@@ -307,10 +325,11 @@ bun scripts/check.mjs agy-cli
 测试用假的 agy 进程（`test/` 下的 ACP stdio 服务）跑完整的 ACP 与 MCP 链路，不调用真实
 agy，不消耗额度。
 
-2026-11-21 模拟回归：output-reliability 17 项、lifecycle 19 项、catalog 41 项、cloak 8 项通过；
-usage 为 37 通过、3 个模拟 Windows 专用用例跳过。完整命令与验收边界见
-[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。旧 usage-settlement 中仍有 3 个工具续接脚本
-依赖已删除的同 session 架构，不能据此宣称整个历史套件通过。真实代理断连和账号链路仍需人工联调。
+本轮模拟回归（2026-11-30，含目录兼容补修）：默认 agent/桥接 52 项、门禁 33 项、catalog 50 项通过；
+usage 为 78 通过、3 个仅供 POSIX 主机模拟 Windows 的用例跳过。门禁已在本机原生 cmd
+及 Git Bash 中实际执行；这不等于真实 agy 已加载并遵从 hook。其他定向回归、完整命令与边界见
+[UPSTREAM-SYNC.md](UPSTREAM-SYNC.md)。本轮未运行整包聚合；旧 smoke 及部分工具续接脚本
+仍有旧 agent/同 session 假设，不声称整个历史套件通过。真实 CLI、代理断连和账号链路仍需人工联调。
 
 ## License
 

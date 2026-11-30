@@ -607,7 +607,10 @@ test("取消后重试：被取消回合的 usage 不并入重试响应", async (
       input_tokens: 1000, output_tokens: 7, cache_read_input_tokens: 200, cache_creation_input_tokens: 0,
     })
     assert.equal(kit.turns.length, 2)
-    assert.deepEqual(plain(kit.turns[0].rawUsage), cancelled)
+    // Cancellation stops this request's process immediately; its late ACP
+    // reply need not arrive. Never borrow it for the new request's usage.
+    assert.equal(kit.acpSpawns[0].child.closed, true)
+    assert.equal(kit.acpSpawns.length, 2)
     assert.deepEqual(plain(kit.turns[1].rawUsage), retry)
     assert.equal(kit.turns[1].rawAcpUsages.length, 1)
   })

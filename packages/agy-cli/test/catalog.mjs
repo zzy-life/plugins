@@ -2,7 +2,8 @@
 // 失败不得冲掉已有动态目录，limit 元数据按家族给出，型号别名与 [1m] 剥除保持可用。
 //
 // 运行：bun test ./catalog.mjs（或在包目录 bun test）
-// 全部经真实仓内 index.mjs 的 plugin.provider.models() / fetch 入口，边界替身见 testkit.mjs。
+// 模型目录经真实 index.mjs 的 plugin.provider.models() / fetch 入口，边界替身见 testkit.mjs。
+// gateway-free 的文件系统回归也直接调用真实 helper，但 home/env 始终只用临时夹具。
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -10,6 +11,7 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { gatewayFreeDir } from "../gateway-free.mjs"
 import {
   BASE_MODEL_ROWS, CATALOG_TTL_MS, baseBody, createBridgeKit, modelsOutput, readSse, sleep, tick,
 } from "./testkit.mjs"
@@ -33,6 +35,61 @@ async function withKit(options, fn) {
   } finally {
     await kit.dispose()
   }
+}
+
+// 只追加内存中的观察导出，不改生产文件；所有路径仍由 testkit 的临时 home/env 提供。
+function withGatewayKit(options, fn) {
+  return withKit({
+    ...options,
+    indexTransform: source => source + "\nexport { usageGeminiDir as __catalogUsageDir, inAccount as __catalogInAccount };\n",
+  }, fn)
+}
+
+const GATEWAY_CONFIG = {
+  gateway: { enabled: true, endpoint: "https://gateway.example.invalid" },
+  models: [{ id: "gateway-only", name: "Gateway Only" }],
+  modelProvider: "desktop-default",
+  telemetry: false,
+  ui: { language: "zh-CN", theme: "暗色" },
+  custom: [1, { keep: true }],
+}
+const FILE_TOKEN = JSON.stringify({
+  token: { access_token: "fixture-access", refresh_token: "fixture-refresh", expiry: "2099-01-01T00:00:00Z" },
+  id_token_email: "fixture@example.invalid",
+})
+
+function gatewayFixture(home, { config = GATEWAY_CONFIG, fileSignIn = true } = {}) {
+  const source = path.join(home, ".gemini")
+  const configFile = path.join(source, "config", "config.json")
+  const tokenFile = path.join(source, "antigravity-cli", "antigravity-oauth-token")
+  const conversations = path.join(source, "antigravity-cli", "conversations")
+  const configText = typeof config === "string" ? config : JSON.stringify(config, null, 2) + "\n"
+  fs.mkdirSync(path.dirname(configFile), { recursive: true })
+  fs.mkdirSync(conversations, { recursive: true })
+  fs.writeFileSync(configFile, configText, "utf8")
+  if (fileSignIn) fs.writeFileSync(tokenFile, FILE_TOKEN, "utf8")
+  return { source, configFile, configText, tokenFile, conversations }
+}
+
+function assertGatewayUnavailable(result) {
+  assert.deepEqual([...result.windows], [], "不可查询时不得伪造 0%/100% 额度")
+  assert.equal(result.signIn, "kept", "目录或 flag 不支持不等于登录失效")
+  assert.match(result.error, /cannot read this Google account.*gateway.*gateway-free directory/i)
+  assert.match(result.error, /--gemini_dir/)
+}
+
+// /usage 仍走真实 fetchUsage/createUsageReader，仅为 kit 的进程内 FakeStream 补齐 destroy。
+// 先排队输出再由 testkit 排队 close，不执行夹具文件、更不会启动真实 agy。
+function replyUsageChild(kit, args, { code = 0, stdout = "", stderr = "" }) {
+  const child = [...kit.children].find(child => child.args === args)
+  assert.ok(child, "没有找到本次模拟额度子进程")
+  child.stdout.destroy = () => {}
+  child.stderr.destroy = () => {}
+  setImmediate(() => {
+    if (stdout) child.stdout.emit("data", Buffer.from(stdout))
+    if (stderr) child.stderr.emit("data", Buffer.from(stderr))
+  })
+  return code
 }
 
 async function timed(fn) {
@@ -94,6 +151,381 @@ test("agy 没存登录时不在后台跑 agy models、不起探测会话，请�
   })
 })
 
+// gateway/文件登录兼容同时覆盖目录 helper、生成实际启动及 step 计量。
+test("gateway 文件登录：private config 只去 gateway/models，token 与 conversations 实时共享", async t => {
+  await withGatewayKit({ acpHelp: "  --gemini-dir string\n" }, async kit => {
+    const fixture = gatewayFixture(kit.home)
+    const extension = path.join(fixture.source, "config", "extensions")
+    fs.mkdirSync(extension)
+    fs.writeFileSync(path.join(extension, "settings.json"), '{"keep":true}', "utf8")
+    const expected = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")
+    const usageDir = await kit.module.__catalogUsageDir()
+    assert.equal(usageDir.gateway, true)
+    assert.equal(usageDir.dir, expected)
+    assert.equal(kit.helpSpawns.length, 0, "额度目录选择不得启动游离于 usage deadline 的 ACP help")
+
+    const own = await kit.module.geminiDirArgs(kit.agyPath)
+    assert.deepEqual([...own.args], ["--gemini-dir", expected])
+    assert.equal(own.dir, expected)
+    const retained = structuredClone(GATEWAY_CONFIG)
+    delete retained.gateway
+    delete retained.models
+    const privateConfig = path.join(expected, "config", "config.json")
+    assert.deepEqual(JSON.parse(fs.readFileSync(privateConfig, "utf8")), retained)
+    assert.equal(fs.lstatSync(privateConfig).isSymbolicLink(), false, "config.json 必须私有，不能改写原文件")
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+    assert.equal(fs.realpathSync(path.join(expected, "config", "extensions")), fs.realpathSync(extension))
+
+    const sharedCli = path.join(expected, "antigravity-cli")
+    assert.equal(fs.lstatSync(sharedCli).isSymbolicLink(), true)
+    assert.equal(fs.realpathSync(sharedCli), fs.realpathSync(path.dirname(fixture.tokenFile)))
+    assert.equal(fs.readFileSync(path.join(sharedCli, "antigravity-oauth-token"), "utf8"), FILE_TOKEN)
+    // 模拟 agy 原子替换 token，而不是只覆写原 inode；目录 junction/symlink 仍应立即读到新文件。
+    fs.writeFileSync(fixture.tokenFile + ".new", FILE_TOKEN.replace("fixture-access", "renewed-fixture"), "utf8")
+    fs.renameSync(fixture.tokenFile + ".new", fixture.tokenFile)
+    assert.match(fs.readFileSync(path.join(sharedCli, "antigravity-oauth-token"), "utf8"), /renewed-fixture/)
+    fs.writeFileSync(path.join(sharedCli, "conversations", "new-session.db"), "fixture step record", "utf8")
+    assert.equal(fs.readFileSync(path.join(fixture.conversations, "new-session.db"), "utf8"), "fixture step record")
+
+    const unchangedAt = fs.statSync(privateConfig).mtimeMs
+    assert.equal(gatewayFreeDir(kit.home, kit.env), expected)
+    assert.equal(fs.statSync(privateConfig).mtimeMs, unchangedAt, "重复准备不得无故改写 private config")
+    const changedConfig = { ...GATEWAY_CONFIG, custom: { updated: true }, gateway: { enabled: true, endpoint: "https://other.example.invalid" } }
+    const changedText = JSON.stringify(changedConfig, null, 2) + "\n"
+    fs.writeFileSync(fixture.configFile, changedText, "utf8")
+    assert.equal(gatewayFreeDir(kit.home, kit.env), expected)
+    const nextRetained = structuredClone(changedConfig)
+    delete nextRetained.gateway
+    delete nextRetained.models
+    assert.deepEqual(JSON.parse(fs.readFileSync(privateConfig, "utf8")), nextRetained)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), changedText)
+    kit.defaultPrompt = async agent => {
+      const launch = kit.acpSpawns.at(-1)
+      assert.equal(launch.args[launch.args.indexOf("--gemini-dir") + 1], expected)
+      assert.equal(launch.args.includes("--agent"), false)
+      assert.equal(launch.args.includes("--add-dir"), false)
+      const hooks = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "hooks.json"), "utf8"))
+      const command = hooks["magpie-tool-gate"].PreToolUse[0].hooks[0].command
+      let gate = command
+      if (fs.existsSync(path.join(launch.cwd, ".agents", "tool-gate.cmd"))) {
+        gate += fs.readFileSync(path.join(launch.cwd, ".agents", "tool-gate.cmd"), "utf8")
+      }
+      assert.ok(gate.includes("mcp_ide-tools_*"))
+      await agent.tool("Read", { path: "/fixture.txt" })
+    }
+    const parsed = await readSse(await kit.request(baseBody()))
+    assert.equal(parsed.error, null)
+    assert.equal(parsed.stopReason, "tool_use")
+    assert.ok(parsed.content.some(block => block.type === "tool_use" && block.name === "Read"))
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), changedText)
+    t.diagnostic(`${process.platform}: antigravity-cli 真实目录链接，token 原子替换及 conversations 双向可见`)
+  })
+})
+
+test("gateway 显式 default：无文件登录也使用 gateway-free，兼容 --gemini_dir help", async () => {
+  await withGatewayKit({ env: { AGY_BRIDGE_GEMINI_DIR: "default" }, acpHelp: "  --gemini_dir string\n" }, async kit => {
+    const fixture = gatewayFixture(kit.home, { fileSignIn: false })
+    const expected = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")
+    assert.equal(kit.module.fileSignIn(), false)
+    const own = await kit.module.geminiDirArgs(kit.agyPath)
+    assert.deepEqual([...own.args], ["--gemini-dir", expected])
+    assert.equal((await kit.module.__catalogUsageDir()).dir, expected)
+    kit.defaultPrompt = async agent => { await agent.text("ok") }
+    const parsed = await readSse(await kit.request(baseBody({ tools: [] })))
+    assert.equal(parsed.error, null)
+    assert.equal(parsed.stopReason, "end_turn")
+    const launch = kit.acpSpawns[0]
+    assert.equal(launch.args[launch.args.indexOf("--gemini-dir") + 1], expected)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+    assert.equal(fs.existsSync(fixture.tokenFile), false, "准备目录不能凭空创造登录凭据")
+  })
+})
+
+test("gateway 正常桥独立 dir 不变，显式自定义 dir 不被文件登录覆盖", async t => {
+  for (const explicit of [false, true]) {
+    await t.test(explicit ? "显式自定义 dir + 文件登录" : "默认桥 dir + 非文件登录", async () => {
+      await withGatewayKit({ acpHelp: "  --gemini-dir string\n" }, async kit => {
+        const fixture = gatewayFixture(kit.home, { fileSignIn: explicit })
+        let expected = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-home")
+        if (explicit) {
+          expected = path.join(kit.tmp, "自定义 bridge dir")
+          kit.env.AGY_BRIDGE_GEMINI_DIR = expected
+        }
+        const usageDir = await kit.module.__catalogUsageDir()
+        assert.equal(usageDir.dir, expected)
+        assert.equal(usageDir.gateway, true)
+        assert.equal(kit.helpSpawns.length, 0)
+        const own = await kit.module.geminiDirArgs(kit.agyPath)
+        assert.deepEqual([...own.args], ["--gemini-dir", expected])
+        assert.equal(fs.existsSync(path.join(expected, "antigravity-cli")), false, "正常独立 dir 不应迁入默认账号的文件")
+        assert.equal(fs.existsSync(path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")), false)
+        assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+      })
+    })
+  }
+})
+
+test("gateway 关闭：文件登录/default 仍用原目录，正常桥 dir 仍独立", async t => {
+  for (const mode of ["file", "default", "bridge"]) {
+    await t.test(mode, async () => {
+      const env = mode === "default" ? { AGY_BRIDGE_GEMINI_DIR: "default" } : {}
+      await withGatewayKit({ env, acpHelp: "  --gemini-dir string\n" }, async kit => {
+        const fixture = gatewayFixture(kit.home, { config: { ...GATEWAY_CONFIG, gateway: { enabled: false } }, fileSignIn: mode === "file" })
+        assert.equal(kit.module.appGatewayOn(), false)
+        const usageDir = await kit.module.__catalogUsageDir()
+        assert.equal(usageDir.gateway, false)
+        assert.equal(usageDir.dir, null)
+        assert.equal(kit.helpSpawns.length, 0)
+        const own = await kit.module.geminiDirArgs(kit.agyPath)
+        if (mode === "bridge") {
+          assert.deepEqual([...own.args], ["--gemini-dir", path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-home")])
+        } else {
+          assert.deepEqual([...own.args], [])
+          assert.equal(own.dir, null)
+          assert.equal(kit.helpSpawns.length, 0)
+        }
+        assert.equal(fs.existsSync(path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")), false)
+        assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+      })
+    })
+  }
+})
+
+test("gateway config 坏 JSON/非对象：private config 不复制坏形状，原文件不变", async () => {
+  await withGatewayKit({}, async kit => {
+    for (const config of ["{", "null", "[]", '[{"gateway":{"enabled":true}}]', "true", "17", '"bad shape"']) {
+      const fixture = gatewayFixture(kit.home, { config })
+      assert.equal(kit.module.appGatewayOn(), config === "{", `gateway 检测：${config}`)
+      const own = gatewayFreeDir(kit.home, kit.env)
+      assert.ok(own, `不能准备目录：${config}`)
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(own, "config", "config.json"), "utf8")), {})
+      assert.equal(fs.readFileSync(fixture.configFile, "utf8"), config)
+    }
+    assert.equal(kit.helpSpawns.length, 0)
+    assert.equal(kit.otherSpawns.length, 0)
+  })
+})
+
+test("gateway 目录无法创建：额度明确不可查询，不启动 /usage、不标凭据失效", async () => {
+  await withGatewayKit({ acpHelp: "  --gemini-dir string\n" }, async kit => {
+    const fixture = gatewayFixture(kit.home)
+    kit.env.XDG_STATE_HOME = path.join(kit.tmp, "state-is-a-file")
+    fs.writeFileSync(kit.env.XDG_STATE_HOME, "block mkdir", "utf8")
+    assert.equal(gatewayFreeDir(kit.home, kit.env), null)
+    const result = await kit.plugin.auth.usage()
+    assertGatewayUnavailable(result)
+    assert.equal(kit.helpSpawns.length, 0)
+    assert.equal(kit.otherSpawns.length, 0)
+    const own = await kit.module.geminiDirArgs(kit.agyPath)
+    assert.deepEqual([...own.args], [])
+    assert.equal(own.dir, null)
+    kit.defaultPrompt = async agent => { await agent.text("ok") }
+    const parsed = await readSse(await kit.request(baseBody({ tools: [] })))
+    assert.equal(parsed.error, null)
+    assert.equal(parsed.stopReason, "end_turn")
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(kit.acpSpawns[0].args.includes("--gemini-dir"), false)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+    assert.equal(fs.readFileSync(fixture.tokenFile, "utf8"), FILE_TOKEN)
+  })
+})
+
+test("gateway ACP 不支持 dir flag：探测与生成均按上游回退原目录", async () => {
+  await withGatewayKit({ acpHelp: "  --log-file string\n" }, async kit => {
+    const fixture = gatewayFixture(kit.home)
+    const own = await kit.module.geminiDirArgs(kit.agyPath)
+    assert.deepEqual([...own.args], [])
+    assert.equal(own.dir, null)
+    assert.equal(kit.helpSpawns.length, 1)
+    assert.equal(fs.existsSync(path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")), false)
+    kit.defaultPrompt = async agent => { await agent.text("ok") }
+    const parsed = await readSse(await kit.request(baseBody({ tools: [] })))
+    assert.equal(parsed.error, null)
+    assert.equal(parsed.stopReason, "end_turn")
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(kit.acpSpawns[0].args.includes("--gemini-dir"), false)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+  })
+})
+
+test("gateway /usage 自行检验隐藏 flag：不探测 ACP，拒绝时明确不可查询、空 groups 不假造额度", async t => {
+  const report = groups => JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } })
+  const cases = [
+    { label: "print flag 不支持", code: 1, stderr: "unknown flag: --gemini_dir", stdout: "" },
+    { label: "网关式空 groups", code: 0, stdout: report([]) },
+    { label: "print 支持但 ACP help 不支持", code: 0, stdout: report([{ name: "Fixture quota", buckets: [{ id: "fixture-5h", window: "5h", remaining_fraction: 0.75 }] }]) },
+  ]
+  for (const scenario of cases) {
+    await t.test(scenario.label, async () => {
+      let kit
+      await withGatewayKit({
+        acpHelp: "  --log-file string\n",
+        onSpawn: (_file, args) => {
+          if (args[0] === "--help") return 0
+          if (args[0] === "--version") return replyUsageChild(kit, args, { stdout: "1.5.19\n" })
+          assert.ok(args.includes("/usage"), `意外的模拟进程：${args}`)
+          return replyUsageChild(kit, args, scenario)
+        },
+      }, async instance => {
+        kit = instance
+        const fixture = gatewayFixture(kit.home)
+        const result = await kit.plugin.auth.usage()
+        const calls = kit.otherSpawns.filter(call => call.args.includes("/usage"))
+        assert.equal(calls.length, 1)
+        const expected = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")
+        assert.deepEqual([...calls[0].args.slice(0, 2)], ["--gemini_dir", expected])
+        assert.equal(calls[0].args[calls[0].args.indexOf("--agent") + 1], "magpie-usage")
+        assert.equal(kit.helpSpawns.length, 0, "usage 不能复用生成路径的 ACP help 探测")
+        assert.equal(kit.acpSpawns.length, 0)
+        assert.equal(fs.existsSync(calls[0].opts.cwd), false, "usage 临时工作区应清理")
+        if (scenario.code === 1) {
+          assertGatewayUnavailable(result)
+        } else if (scenario.label === "网关式空 groups") {
+          assert.deepEqual([...result.windows], [])
+          assert.equal(result.signIn, "kept")
+          assert.match(result.error, /Limits not available.*no enabled, measured quota buckets/)
+        } else {
+          assert.equal(result.error, undefined)
+          assert.equal(result.windows.length, 1)
+          assert.equal(result.windows[0].used, 25)
+          assert.equal(result.windows[0].aside, true)
+          assert.equal(result.signIn, "kept")
+        }
+        assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+      })
+    })
+  }
+})
+
+test("gateway currentHome 独立账号仍 args[]，额度拒绝复用默认账号的私有目录", async () => {
+  await withGatewayKit({ acpHelp: "  --gemini-dir string\n" }, async kit => {
+    gatewayFixture(kit.home)
+    const accountHome = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "accounts", "abcde12345")
+    const fixture = gatewayFixture(accountHome)
+    await kit.module.__catalogInAccount(accountHome, async () => {
+      const own = await kit.module.geminiDirArgs(kit.agyPath)
+      assert.deepEqual([...own.args], [])
+      assert.equal(own.dir, null)
+      const usageDir = await kit.module.__catalogUsageDir()
+      assert.equal(usageDir.gateway, true)
+      assert.equal(usageDir.dir, null)
+    })
+    const result = await kit.plugin.auth.usage(async () => ({ metadata: { agyHome: "abcde12345" } }))
+    assertGatewayUnavailable(result)
+    assert.equal(kit.helpSpawns.length, 0)
+    assert.equal(kit.otherSpawns.length, 0)
+    assert.equal(fs.existsSync(path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")), false)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+  })
+})
+
+test("gateway 生成沿用无网关镜像：保留文件登录并读取共享 conversations 的 SQLite 增量计量", async t => {
+  let DatabaseSync
+  try {
+    const sqlite = await import("node:sqlite")
+    DatabaseSync = sqlite.DatabaseSync
+  } catch {
+    t.skip("当前 Node 没有 node:sqlite，未验证真实 step 存储")
+    return
+  }
+  await withGatewayKit({ acpHelp: "  --gemini-dir string\n" }, async kit => {
+    const fixture = gatewayFixture(kit.home)
+    // Do not preselect a directory: generation must choose the gateway-free
+    // mirror itself and retain the token/conversation directory links.
+    const ownDir = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")
+    const skill = "fixture-gateway-skill"
+    fs.mkdirSync(path.join(fixture.source, "antigravity-cli", "builtin", "skills", skill), { recursive: true })
+    let sourceDb
+    kit.defaultPrompt = async agent => {
+      const launch = kit.acpSpawns.at(-1)
+      assert.equal(launch.args[launch.args.indexOf("--gemini-dir") + 1], ownDir)
+      assert.equal(launch.args.includes("--agent"), false)
+      assert.equal(fs.readFileSync(path.join(ownDir, "antigravity-cli", "antigravity-oauth-token"), "utf8"), FILE_TOKEN)
+      const config = JSON.parse(fs.readFileSync(path.join(ownDir, "config", "config.json"), "utf8"))
+      assert.equal(config.gateway, undefined)
+      assert.equal(config.models, undefined)
+      const skills = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "skills.json"), "utf8"))
+      assert.ok(skills.exclude.includes(skill))
+      const hooks = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "hooks.json"), "utf8"))
+      assert.equal(hooks["magpie-tool-gate"].PreToolUse[0].matcher, "*")
+      const [turn] = kit.turns
+      assert.equal(turn.stepsFile, path.join(ownDir, "antigravity-cli", "conversations", `${agent.sessionId}.db`))
+      assert.equal(fs.realpathSync(path.dirname(turn.stepsFile)), fs.realpathSync(fixture.conversations))
+      // 在原 conversations 写入两次模型调用；若误用 ACP 累计，input 会是 210 而不是末次 110。
+      sourceDb = path.join(fixture.conversations, `${agent.sessionId}.db`)
+      const db = new DatabaseSync(sourceDb)
+      try {
+        db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)")
+        const insert = db.prepare("INSERT INTO steps VALUES (?, 15, 3, ?)")
+        // Protobuf field 9：input / output / cache read / thinking，均用单字节 varint。
+        insert.run(1, Buffer.from([0x4a, 8, 0x10, 100, 0x18, 3, 0x28, 20, 0x48, 1]))
+        insert.run(2, Buffer.from([0x4a, 8, 0x10, 110, 0x18, 4, 0x28, 25, 0x48, 2]))
+      } finally {
+        db.close()
+      }
+      await agent.text("ok")
+      return { stopReason: "end_turn", usage: { inputTokens: 210, cachedReadTokens: 45, outputTokens: 7, thoughtTokens: 3, totalTokens: 262 } }
+    }
+    const parsed = await readSse(await kit.request(baseBody({ tools: [], model: "agy-cli/gemini-4-argon" })))
+    assert.equal(parsed.error, null, JSON.stringify(parsed.error))
+    assert.deepEqual(parsed.usage, {
+      input_tokens: 110,
+      cache_read_input_tokens: 25,
+      cache_creation_input_tokens: 0,
+      output_tokens: 7,
+      output_tokens_details: { thinking_tokens: 3 },
+    })
+    const [turn] = kit.turns
+    assert.equal(turn.stepUsageReconciled, true)
+    assert.equal(fs.realpathSync(turn.stepsFile), fs.realpathSync(sourceDb))
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+    t.diagnostic(`${process.platform}: 原目录 SQLite → 私有目录 step 路径 → fetch/SSE 计量，两个调用合计输出且仅取末次输入`)
+  })
+})
+
+test("gateway Windows 文件 symlink EPERM 回退 copy：非实时共享，不把快照当成 token 链接", { concurrency: false }, async t => {
+  await withKit({}, async kit => {
+    const fixture = gatewayFixture(kit.home)
+    const looseFile = path.join(fixture.source, "config", "preferences.json")
+    fs.writeFileSync(looseFile, "original preference", "utf8")
+    const originalSymlink = fs.symlinkSync
+    const attempted = []
+    let own
+    // 只在本次同步 helper 调用、且目标是临时 home 时注入无文件链接权限；目录 junction 仍真建。
+    fs.symlinkSync = (target, file, type) => {
+      const relative = path.relative(fixture.source, target)
+      assert.equal(path.isAbsolute(relative), false, "只允许拦截临时 home 下的源路径")
+      assert.ok(relative !== ".." && !relative.startsWith(`..${path.sep}`), "不能触及临时 home 以外的路径")
+      attempted.push(type)
+      if (type === "file") throw Object.assign(new Error("fixture file symlink denied"), { code: "EPERM" })
+      return originalSymlink(target, file, type)
+    }
+    try {
+      own = gatewayFreeDir(kit.home, kit.env, "win32")
+    } finally {
+      fs.symlinkSync = originalSymlink
+    }
+    assert.ok(own)
+    assert.ok(attempted.includes("file"), "未实际触发文件 symlink 无权限分支")
+    assert.ok(attempted.includes("junction"), "目录没有使用真实 junction 分支")
+    const copy = path.join(own, "config", "preferences.json")
+    assert.equal(fs.lstatSync(copy).isSymbolicLink(), false)
+    assert.equal(fs.readFileSync(copy, "utf8"), "original preference")
+    fs.writeFileSync(looseFile, "source changed", "utf8")
+    assert.equal(fs.readFileSync(copy, "utf8"), "original preference", "copy 不会随源文件实时更新")
+    assert.equal(gatewayFreeDir(kit.home, kit.env, "win32"), own)
+    assert.equal(fs.readFileSync(copy, "utf8"), "original preference", "当前 helper 保留已复制文件，再调用也不会刷新它")
+    fs.writeFileSync(copy, "private changed", "utf8")
+    assert.equal(fs.readFileSync(looseFile, "utf8"), "source changed", "copy 的写入也不会回传")
+    const linkedToken = path.join(own, "antigravity-cli", "antigravity-oauth-token")
+    fs.writeFileSync(fixture.tokenFile, FILE_TOKEN.replace("fixture-access", "token-through-junction"), "utf8")
+    assert.equal(fs.realpathSync(linkedToken), fs.realpathSync(fixture.tokenFile))
+    assert.match(fs.readFileSync(linkedToken, "utf8"), /token-through-junction/)
+    assert.equal(fs.readFileSync(fixture.configFile, "utf8"), fixture.configText)
+    t.diagnostic(`${process.platform}: 文件 EPERM 为受控注入；目录 junction 真实创建；copy 双向不共享且重复准备不刷新，token 不受影响`)
+  })
+})
+
 test("首次 agy models 卡死时 750ms 内返回非空静态目录", async () => {
   await withKit({ modelsBehavior: { hang: true } }, async (kit) => {
     const { value, ms } = await timed(() => kit.models())
@@ -141,7 +573,10 @@ test("会话开放的型号才列出：不等请求，探测会话就列出 Clau
     assert.equal(kit.acpLog.filter(entry => entry.method === "session/prompt").length, 0, "探测不应发 prompt")
     assert.equal(kit.acpLog.filter(entry => entry.method === "session/new").length, 1)
     assert.equal(kit.acpLog.find(entry => entry.method === "initialize")?.params?.clientInfo?.name, "opencode-agy-cli-auth")
-    assert.deepEqual(kit.acpSpawns.map(spawn => spawn.args), [["acp"]])
+    assert.deepEqual(kit.acpSpawns.map(spawn => spawn.args), [[
+      "acp", "--gemini-dir", path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-home"),
+      "--include-default-customizations=false",
+    ]])
     assert.equal(kit.children.size, 0, "探测的 agy acp 应已退出")
     // 已知开放什么之后不再探测。
     kit.clock.advance(CATALOG_TTL_MS)
@@ -321,7 +756,7 @@ test("#1064 agyPath 变了，旧 agy 开放的型号不再列出，新 agy 重�
   })
 })
 
-test("握手报出的 agy 版本低于 1.4.12 时拒绝会话并说明原因", async () => {
+test("生成握手低于 1.5.19 时拒绝会话，不提高目录探测的独立门槛", async () => {
   await withKit({ agentVersion: "1.4.11" }, async (kit) => {
     kit.defaultPrompt = async (agent) => {
       await agent.text("ok")
@@ -329,7 +764,8 @@ test("握手报出的 agy 版本低于 1.4.12 时拒绝会话并说明原因", a
     }
     const response = await kit.request(baseBody({ model: "agy-cli/gemini-4-argon", tools: [], messages: [{ role: "user", content: "hi" }] }))
     const text = response.status === 200 ? JSON.stringify((await readSse(response)).error) : await response.text()
-    assert.match(text, /agy 1\.4\.11 is older than 1\.4\.12/)
+    assert.match(text, /generation requires agy 1\.5\.19 or later.*reported version: 1\.4\.11/)
+    assert.equal(kit.module.MIN_AGY_VERSION, "1.4.12")
     assert.equal(kit.acpLog.filter(entry => entry.method === "session/new").length, 0, "旧版本不应开会话")
   })
 })
@@ -513,7 +949,7 @@ test("gpt-oss-120b 裸名映射到 medium，请求型号尾部 [1m] 被剥除", 
     ["agy-cli/gpt-oss-120b", "gpt-oss-120b-medium", "gpt-oss-120b"],
     ["agy-cli/gpt-oss-120b[1m]", "gpt-oss-120b-medium", "gpt-oss-120b"],
     ["agy-cli/gpt-oss-120b-medium", "gpt-oss-120b-medium", "gpt-oss-120b-medium"],
-    ["agy-cli/gemini-4-argon[1m]", "gemini-4-argon-high", "gemini-4-argon"],
+    ["agy-cli/gemini-4-argon[1m]", "gemini-4-argon-medium", "gemini-4-argon"],
     ["agy-cli/claude-sonnet-5-5[1M]", "claude-sonnet-5-5-high", "claude-sonnet-5-5"],
   ]
   for (const [requested, agyModel, echoed] of cases) {

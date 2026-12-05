@@ -84,10 +84,10 @@ test("Windows sessions dial a shared nc.exe built once, never nc.cmd", async () 
     assert.equal(builds[0].file, BUN)
     assert.ok(builds[0].args.includes("--windows-hide-console"))
     const dir = agyPathDir(kit, 0)
-    assert.match(path.basename(dir), /^magpie-agy-bridge-nc-[0-9a-f]{16}$/)
+    assert.match(path.basename(dir), /^pi-agy-bridge-nc-[0-9a-f]{16}$/)
     assert.equal(agyPathDir(kit, 1), dir)
     assert.deepEqual(fs.readdirSync(dir).sort(), ["nc.exe", "runtime"])
-    assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("magpie-agy-bridge-bin-") || name.startsWith("magpie-agy-bridge-ncbuild-")))
+    assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("pi-agy-bridge-bin-") || name.startsWith("pi-agy-bridge-ncbuild-")))
 
     // A later host with the same runtime and server reuses the exe.
     const later = await windowsKit()
@@ -131,12 +131,12 @@ test("a runtime under a non-ASCII folder builds nc.exe from an ASCII copy", asyn
     assert.equal(path.basename(builds[0].file), "magpie-bun.exe")
     assert.deepEqual(seen, [{ file: builds[0].file, copied: "MZ fake bun" }])
     const dir = agyPathDir(kit)
-    assert.match(path.basename(dir), /^magpie-agy-bridge-nc-[0-9a-f]{16}$/)
+    assert.match(path.basename(dir), /^pi-agy-bridge-nc-[0-9a-f]{16}$/)
     assert.deepEqual(fs.readdirSync(dir).sort(), ["nc.exe", "runtime"])
     // The copy goes with the build dir.
     for (let i = 0; i < 1000 && fs.existsSync(builds[0].file); i++) await new Promise(resolve => setImmediate(resolve))
     assert.equal(fs.existsSync(builds[0].file), false)
-    assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("magpie-agy-bridge-ncbuild-")))
+    assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("pi-agy-bridge-ncbuild-")))
   } finally {
     await kit.dispose()
     fs.rmSync(outside, { recursive: true, force: true })
@@ -160,7 +160,7 @@ test("a new nc.exe build removes this runtime's older nc dirs and keeps others",
   const kit = await windowsKit()
   try {
     const plant = (name, runtime) => {
-      const dir = path.join(kit.tmp, "magpie-agy-bridge-nc-" + name)
+      const dir = path.join(kit.tmp, "pi-agy-bridge-nc-" + name)
       fs.mkdirSync(dir)
       fs.writeFileSync(path.join(dir, "nc.exe"), "MZ old")
       if (runtime) fs.writeFileSync(path.join(dir, "runtime"), runtime)
@@ -188,9 +188,9 @@ test("Windows falls back to nc.cmd when the runtime can't build nc.exe", async (
     try {
       await turn(kit, "hi")
       const dir = agyPathDir(kit)
-      assert.match(path.basename(dir), /^magpie-agy-bridge-bin-/)
+      assert.match(path.basename(dir), /^pi-agy-bridge-bin-/)
       assert.deepEqual(fs.readdirSync(dir), ["nc.cmd"])
-      assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("magpie-agy-bridge-nc")))
+      assert.ok(!fs.readdirSync(kit.tmp).some((name) => name.startsWith("pi-agy-bridge-nc")))
     } finally {
       await kit.dispose()
     }

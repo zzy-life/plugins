@@ -61,8 +61,8 @@ test("default-agent files install wildcard hooks, rules and discovered skill exc
   assert.ok(skills.exclude.includes("swarm"))
   assert.equal(new Set(skills.exclude).size, skills.exclude.length)
   const hooks = JSON.parse(fs.readFileSync(path.join(dir, ".agents/hooks.json"), "utf8"))
-  assert.equal(hooks["magpie-tool-gate"].PreToolUse[0].matcher, "*")
-  assert.equal(hooks["magpie-tool-gate"].PreToolUse[0].hooks[0].type, "command")
+  assert.equal(hooks["pi-tool-gate"].PreToolUse[0].matcher, "*")
+  assert.equal(hooks["pi-tool-gate"].PreToolUse[0].hooks[0].type, "command")
   assert.equal(fs.existsSync(path.join(dir, ".agents/agents/magpie-bridge/agent.md")), false)
   assert.equal(typeof env, "object")
 })
@@ -109,7 +109,7 @@ function copyRuntime(dir) {
 
 function installedCommand(dir) {
   const hooks = JSON.parse(fs.readFileSync(path.join(dir, ".agents/hooks.json"), "utf8"))
-  return hooks["magpie-tool-gate"].PreToolUse[0].hooks[0].command
+  return hooks["pi-tool-gate"].PreToolUse[0].hooks[0].command
 }
 
 for (const unicode of [false, true]) {
@@ -129,8 +129,8 @@ for (const unicode of [false, true]) {
     assert.match(wrapper, /DisableDelayedExpansion/)
     assert.match(wrapper, /^[\x00-\x7f]*$/)
     if (unicode) {
-      assert.equal(env.MAGPIE_AGY_HOOK_RUNTIME, runtime)
-      assert.equal(env.MAGPIE_AGY_HOOK_GATE, gate)
+      assert.equal(env.PI_AGY_HOOK_RUNTIME, runtime)
+      assert.equal(env.PI_AGY_HOOK_GATE, gate)
     }
     for (const [name, expected] of [["mcp_ide-tools_Read", "allow"], ["read_file", "deny"]]) {
       const result = spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${installedCommand(workspace)}"`], {

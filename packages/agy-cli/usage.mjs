@@ -340,14 +340,14 @@ export async function fetchUsage(agy, {
   }
   if (folder?.gateway && !folder.dir) throw new UsageError(GATEWAY_NO_FOLDER)
   const folderArgs = folder?.gateway ? ["--gemini_dir", folder.dir] : []
-  const directory = await fs.mkdtemp(path.join(tempRoot, "magpie-agy-usage-"))
+  const directory = await fs.mkdtemp(path.join(tempRoot, "pi-agy-usage-"))
   let pendingTreeKill = null
   try {
     await fs.chmod(directory, 0o700)
-    const agentDir = path.join(directory, ".agents", "agents", "magpie-usage")
+    const agentDir = path.join(directory, ".agents", "agents", "pi-usage")
     await fs.mkdir(agentDir, { recursive: true })
     await fs.writeFile(path.join(agentDir, "agent.md"), [
-      "---", "name: magpie-usage", "description: Read CLI usage only", "mainAgent: true", "subagent: false",
+      "---", "name: pi-usage", "description: Read CLI usage only", "mainAgent: true", "subagent: false",
       "tools: []", "mcpServers: []", "---", "Do not run model prompts or tools.", "",
     ].join("\n"), { mode: 0o600 })
     if (process.platform === "win32") {
@@ -383,7 +383,7 @@ export async function fetchUsage(agy, {
       if (!supportedVersion(version.stdout)) throw new UsageError("agy usage reports require a verified agy version 1.1.11 or later. Update the CLI.")
       if (binary) versionCache.set(binary, { code: 0, stdout: version.stdout, stderr: "" })
     }
-    const result = await run(agy, [...folderArgs, "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options)
+    const result = await run(agy, [...folderArgs, "-p", "/usage", "--output-format", "json", "--agent", "pi-usage", "--print-timeout", `${Math.max(1, Math.ceil((deadline - Date.now()) / 1000))}s`], options)
     if (folderArgs.length && result.code !== 0 && /(?:unknown|unrecognized|undefined|provided but not defined)[^\r\n]*gemini[-_]dir/i.test(result.stderr + "\n" + result.stdout)) {
       throw new UsageError(GATEWAY_NO_FOLDER)
     }

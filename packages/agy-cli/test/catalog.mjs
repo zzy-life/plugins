@@ -205,7 +205,7 @@ test("gateway 文件登录：private config 只去 gateway/models，token 与 co
       assert.equal(launch.args.includes("--agent"), false)
       assert.equal(launch.args.includes("--add-dir"), false)
       const hooks = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "hooks.json"), "utf8"))
-      const command = hooks["magpie-tool-gate"].PreToolUse[0].hooks[0].command
+      const command = hooks["pi-tool-gate"].PreToolUse[0].hooks[0].command
       let gate = command
       if (fs.existsSync(path.join(launch.cwd, ".agents", "tool-gate.cmd"))) {
         gate += fs.readFileSync(path.join(launch.cwd, ".agents", "tool-gate.cmd"), "utf8")
@@ -374,7 +374,7 @@ test("gateway /usage 自行检验隐藏 flag：不探测 ACP，拒绝时明确�
         assert.equal(calls.length, 1)
         const expected = path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-own")
         assert.deepEqual([...calls[0].args.slice(0, 2)], ["--gemini_dir", expected])
-        assert.equal(calls[0].args[calls[0].args.indexOf("--agent") + 1], "magpie-usage")
+        assert.equal(calls[0].args[calls[0].args.indexOf("--agent") + 1], "pi-usage")
         assert.equal(kit.helpSpawns.length, 0, "usage 不能复用生成路径的 ACP help 探测")
         assert.equal(kit.acpSpawns.length, 0)
         assert.equal(fs.existsSync(calls[0].opts.cwd), false, "usage 临时工作区应清理")
@@ -447,7 +447,7 @@ test("gateway 生成沿用无网关镜像：保留文件登录并读取共享 co
       const skills = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "skills.json"), "utf8"))
       assert.ok(skills.exclude.includes(skill))
       const hooks = JSON.parse(fs.readFileSync(path.join(launch.cwd, ".agents", "hooks.json"), "utf8"))
-      assert.equal(hooks["magpie-tool-gate"].PreToolUse[0].matcher, "*")
+      assert.equal(hooks["pi-tool-gate"].PreToolUse[0].matcher, "*")
       const [turn] = kit.turns
       assert.equal(turn.stepsFile, path.join(ownDir, "antigravity-cli", "conversations", `${agent.sessionId}.db`))
       assert.equal(fs.realpathSync(path.dirname(turn.stepsFile)), fs.realpathSync(fixture.conversations))
@@ -569,10 +569,14 @@ test("会话开放的型号才列出：不等请求，探测会话就列出 Clau
     assert.equal(after["gemini-3.8-flash"], undefined, "会话没开放的 Gemini 也不应列出")
     assert.equal(after["mystery-model"], undefined)
     assert.ok(after["gemini-4-argon"])
-    // 探测只开会话、不发 prompt，用插件自己的名字，进程跑完就关。
+    // 探测只开会话、不发 prompt，与生成统一使用 pi-agy 的自报身份，进程跑完就关。
     assert.equal(kit.acpLog.filter(entry => entry.method === "session/prompt").length, 0, "探测不应发 prompt")
     assert.equal(kit.acpLog.filter(entry => entry.method === "session/new").length, 1)
-    assert.equal(kit.acpLog.find(entry => entry.method === "initialize")?.params?.clientInfo?.name, "opencode-agy-cli-auth")
+    assert.deepEqual(kit.acpLog.find(entry => entry.method === "initialize")?.params?.clientInfo, {
+      name: "pi-agy",
+      title: "Pi Antigravity Provider",
+      version: "1.5.0",
+    })
     assert.deepEqual(kit.acpSpawns.map(spawn => spawn.args), [[
       "acp", "--gemini-dir", path.join(kit.env.XDG_STATE_HOME, "magpie-agy-bridge", "agy-home"),
       "--include-default-customizations=false",

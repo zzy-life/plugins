@@ -59,6 +59,14 @@ for (const [label, overrides] of [
       assert.equal(files.hasAgent, false)
       assert.match(files.instructions, /Return the requested content directly/)
       assert.match(files.instructions, /Do not call tools/)
+      assert.deepEqual(Object.keys(files.hooks), ["pi-tool-gate"])
+      assert.match(path.basename(files.launch.cwd), /^pi-agy-bridge-/)
+      const init = kit.acpLog.find(entry => entry.method === "initialize")
+      assert.deepEqual(init.params.clientInfo, {
+        name: "pi-agy",
+        title: "Pi Antigravity Provider",
+        version: "1.5.0",
+      })
       const { args, env } = files.launch
       assert.equal(args.includes("--agent"), false)
       assert.equal(args.includes("--ide-mcp-port"), false)
@@ -68,7 +76,7 @@ for (const [label, overrides] of [
       assert.equal(env.PATH, kit.env.PATH)
       assert.equal(kit.controlHandler, null)
       assert.equal(kit.otherSpawns.some(launch => launch.args[0] === "build"), false, "text-only requests must not build an MCP shim")
-      assert.equal(fs.readdirSync(kit.tmp).some(name => /^magpie-agy-bridge-(?:bin|nc)/.test(name)), false)
+      assert.equal(fs.readdirSync(kit.tmp).some(name => /^pi-agy-bridge-(?:bin|nc)/.test(name)), false)
       await assertStopped(kit)
     })
   })
@@ -423,8 +431,8 @@ test("default-agent: Windows hookEnv is merged into the agy environment", async 
   await withKit({ platform: "win32", execPath: "C:\\测试 runtime\\node.exe" }, async kit => {
     kit.defaultPrompt = async agent => {
       const files = workspaceFiles(kit)
-      assert.equal(files.launch.env.MAGPIE_AGY_HOOK_RUNTIME, "C:\\测试 runtime\\node.exe")
-      assert.match(files.wrapper, /%MAGPIE_AGY_HOOK_RUNTIME%/)
+      assert.equal(files.launch.env.PI_AGY_HOOK_RUNTIME, "C:\\测试 runtime\\node.exe")
+      assert.match(files.wrapper, /%PI_AGY_HOOK_RUNTIME%/)
       await agent.text("ok")
     }
     await readJson(await kit.request(baseBody({ tools: [], stream: false })))
@@ -438,7 +446,7 @@ test("default-agent: hook setup failure prevents ACP spawn and removes the works
     assert.notEqual(response.status, 200)
     assert.match(await response.text(), /invalid Windows hook argument/)
     assert.equal(kit.acpSpawns.length, 0)
-    assert.equal(fs.readdirSync(kit.tmp).some(name => name.startsWith("magpie-agy-bridge-")), false)
+    assert.equal(fs.readdirSync(kit.tmp).some(name => name.startsWith("pi-agy-bridge-")), false)
     await assertStopped(kit)
   })
 })

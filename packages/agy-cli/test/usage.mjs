@@ -336,7 +336,7 @@ const record = {
   update: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
   path: process.env.PATH, browser: process.env.BROWSER,
   browserContent: (() => { try { return fs.readFileSync(process.env.BROWSER, "utf8") } catch { return null } })(),
-  agent: fs.readFileSync(path.join(process.cwd(), ".agents/agents/magpie-usage/agent.md"), "utf8"),
+  agent: fs.readFileSync(path.join(process.cwd(), ".agents/agents/pi-usage/agent.md"), "utf8"),
   mode: fs.statSync(process.cwd()).mode & 0o777,
   guard: guardRun.status,
 }
@@ -408,7 +408,7 @@ else if (version) {
       try { logs = await this.logs() } catch (error) { if (error?.code !== "ENOENT") throw error }
       return [...new Set([...children.map(child => child.pid), ...logs.map(log => log.pid)])]
     },
-    async assertClean() { assert.deepEqual((await fs.readdir(directory)).filter(name => name.startsWith("magpie-agy-usage-")), []) },
+    async assertClean() { assert.deepEqual((await fs.readdir(directory)).filter(name => name.startsWith("pi-agy-usage-")), []) },
   }
 }
 
@@ -449,7 +449,7 @@ test("queries only the structured command in a private, restricted workspace and
     assert.notEqual(actual.options.env, f.env)
   }
   assert.deepEqual(logs[0].args, ["--version"])
-  assert.deepEqual(logs[1].args.slice(0, 6), ["-p", "/usage", "--output-format", "json", "--agent", "magpie-usage"])
+  assert.deepEqual(logs[1].args.slice(0, 6), ["-p", "/usage", "--output-format", "json", "--agent", "pi-usage"])
   assert.equal(logs[1].args[6], "--print-timeout")
   assert.match(logs[1].args[7], /^\d+s$/)
   for (const log of logs) {
@@ -607,7 +607,7 @@ test("retries locked-directory removal (EBUSY) until it succeeds", async t => {
   }
   assert.equal(result.windows[0].used, 25)
   assert.equal(attempts.length, 3)
-  for (const target of attempts) assert.ok(path.basename(target).startsWith("magpie-agy-usage-"))
+  for (const target of attempts) assert.ok(path.basename(target).startsWith("pi-agy-usage-"))
   await f.assertClean()
 })
 
@@ -630,7 +630,7 @@ test("stops retrying locked-directory removal after four attempts without failin
   }
   assert.equal(attempts, 4)
   const root = path.dirname(f.env.TEST_LOG)
-  for (const name of (await fs.readdir(root)).filter(name => name.startsWith("magpie-agy-usage-"))) {
+  for (const name of (await fs.readdir(root)).filter(name => name.startsWith("pi-agy-usage-"))) {
     await fs.rm(path.join(root, name), { recursive: true, force: true })
   }
   await f.assertClean()
@@ -1878,7 +1878,7 @@ test("gateway usage passes only top-level --gemini_dir and keeps the dedicated u
   assert.deepEqual(observed, [f.executable])
   const logs = await f.logs()
   assert.deepEqual(logs[0].args, ["--version"], "gateway compatibility must not launch ACP help")
-  assert.deepEqual(logs[1].args.slice(0, 8), ["--gemini_dir", directory, "-p", "/usage", "--output-format", "json", "--agent", "magpie-usage"])
+  assert.deepEqual(logs[1].args.slice(0, 8), ["--gemini_dir", directory, "-p", "/usage", "--output-format", "json", "--agent", "pi-usage"])
   assert.equal(logs[1].geminiDir, directory)
   await fetchUsage(f.executable, { ...f.options, geminiDir: async () => ({ gateway: false, dir: directory }) })
   const plain = (await f.reportLogs())[1]

@@ -734,7 +734,7 @@ const legacyModel = "agy-cli/gemini-test-low"
   check("auth.usage does not invent Google account identity", !usage.user && !usage.plan)
   const calls = logs().filter(event => event.type === "usage")
   check("auth.usage uses a separate cleaned workspace", calls.length === 1 && !fs.existsSync(calls[0].cwd))
-  check("auth.usage runs only the native usage command", calls[0]?.args.includes("/usage") && calls[0]?.args.includes("magpie-usage"))
+  check("auth.usage runs only the native usage command", calls[0]?.args.includes("/usage") && calls[0]?.args.includes("pi-usage"))
 }
 
 {
@@ -1009,9 +1009,9 @@ async function launchedModel(body) {
   const init = inits().at(-1)
   const user = lastOf("user")
   check("text-only ACP session uses the default agent", !init.args.includes("--agent") && !init.agentConfig, JSON.stringify(init.args))
-  check("text-only workspace guides direct responses and denies every tool", init.instructions.includes("Do not call tools") && init.hooks?.["magpie-text-only"]?.PreToolUse?.[0]?.matcher === "*", JSON.stringify(init.hooks))
+  check("text-only workspace guides direct responses and denies every tool", init.instructions.includes("Do not call tools") && init.hooks?.["pi-tool-gate"]?.PreToolUse?.[0]?.matcher === "*", JSON.stringify(init.hooks))
   check("agy keeps its own prompt components by default", !init.agentConfig.includes("excludeDefaultComponents"), init.agentConfig)
-  check("ACP client names itself, not an editor", init.clientInfo?.name === "opencode-agy-cli-auth" && init.clientInfo?.version === JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, JSON.stringify(init.clientInfo))
+  check("ACP client reports the pi-agy identity", init.clientInfo?.name === "pi-agy" && init.clientInfo?.title === "Pi Antigravity Provider" && init.clientInfo?.version === "1.5.0", JSON.stringify(init.clientInfo))
   // bzs_1 on X (11-15): Antigravity turns away agents' prompts appended to
   // agy's own with a bare 429, so they go in the first user turn by default.
   check("client system prompt is not appended to agy's own", init.systemAppend === null, JSON.stringify(init.systemAppend))
@@ -1107,7 +1107,7 @@ for (const [name, system, headers, expectedDir, named] of [
   check(`${name} uses only an available absolute add-dir`, stopOf(final) === "end_turn" && init.addDir === expectedDir)
   const told = lastOf("user").text
   check(`${name} identifies where client tools run`, told.includes(JSON.stringify(named)) && told.includes("where every tool runs"), told)
-  check(`${name} keeps agent configuration isolated`, init.cwd !== expectedDir && init.cwd.includes("magpie-agy-bridge-"))
+  check(`${name} keeps agent configuration isolated`, init.cwd !== expectedDir && init.cwd.includes("pi-agy-bridge-"))
 }
 
 let nativeBody

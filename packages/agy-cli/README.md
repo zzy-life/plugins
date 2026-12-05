@@ -16,9 +16,10 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
 翻译成 ACP（Agent Client Protocol）消息，交给本机的 `agy acp` 进程处理，再把输出翻译回
 流式响应。
 
-- 底层是真正的 agy CLI，走它自带的 ACP 通道。ACP 握手里的 `clientInfo` 是本插件自己的
-  包名和版本（`opencode-agy-cli-auth`），不冒充 Zed 或其它编辑器。额度也只通过 agy 自己的
-  `/usage` 查询，插件不直接请求 Google 内部额度接口或代续期 OAuth（见「额度」）。
+- 底层是真正的 agy CLI，走它自带的 ACP 通道。ACP 握手的 `clientInfo` 参照第三方
+  `pi-agy-provider`，固定为 `pi-agy` / `Pi Antigravity Provider` / `1.5.0`。这只是自报字段，
+  不代表实际宿主变成 Pi，也不构成合规保证。额度只通过 agy 自己的 `/usage` 查询，
+  插件不直接请求 Google 内部额度接口或代续期 OAuth（见「额度」）。
 - 客户端自己的工具（读写文件、执行命令等）通过 MCP 暴露给模型。插件将工具调用返回给
   客户端执行；客户端在后续请求中发送结果，插件在新 ACP 会话中以文本重放历史和结果。
 - 账号风险不由插件决定。Google 的使用政策变化时，插件无法替你保证账号不受限制。
@@ -195,7 +196,7 @@ magpie quota agy-cli --json
 magpie quota refresh agy-cli --json
 ```
 
-额度只来自 `agy -p /usage --output-format json --agent magpie-usage`，按当前账号显示订阅窗口，
+额度只来自 `agy -p /usage --output-format json --agent pi-usage`，按当前账号显示订阅窗口，
 仅作展示，不影响模型路由。插件不直接访问 Google 内部额度接口、不代续期 OAuth，也不新增邮箱查询。
 没有可测量数据时显示 "Limits not available"，不伪造 0% 或 100%。生成 token 计量口径不变。
 

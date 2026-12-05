@@ -22,10 +22,11 @@ them to a local `agy acp` process, and converts the output back into a streamed
 response.
 
 - The work is done by the real agy CLI over the ACP channel it ships with. The
-  ACP handshake's `clientInfo` is the plugin's own package name and version
-  (`opencode-agy-cli-auth`), not Zed or any other editor. Quota is also read only
-  through agy's own `/usage`; the plugin no longer calls Google's internal quota
-  endpoints or renews OAuth tokens itself (see "Usage quota").
+  ACP handshake's `clientInfo` follows the third-party `pi-agy-provider`, fixed at
+  `pi-agy` / `Pi Antigravity Provider` / `1.5.0`. This is self-reported metadata;
+  it neither turns the actual host into Pi nor guarantees compliance. Quota is
+  read only through agy's own `/usage`; the plugin does not call Google's internal
+  quota endpoints or renew OAuth tokens itself (see "Usage quota").
 - Tools that belong to the client, such as file reads, writes and shell commands,
   are exposed to the model over MCP. The plugin returns tool calls to the client
   for execution. The client sends results in a later request, and the plugin
@@ -274,7 +275,7 @@ magpie quota agy-cli --json
 magpie quota refresh agy-cli --json
 ```
 
-Quota comes only from `agy -p /usage --output-format json --agent magpie-usage`,
+Quota comes only from `agy -p /usage --output-format json --agent pi-usage`,
 for the current account. Windows are display-only and do not change model routing.
 The plugin does not call Google's internal quota APIs, renew OAuth tokens, or add
 email lookups. Unknown quota is never presented as a fake 0% or 100%. Generation

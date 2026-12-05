@@ -46,15 +46,12 @@ export function agyTooOld(version, minimum = MIN_AGY_VERSION) {
   }
   return null
 }
-// agy is told who is connecting: this plugin, by its own package name.
-const CLIENT_INFO = (() => {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"))
-    return { name: String(pkg.name).replace(/^@[^/]+\//, ""), version: String(pkg.version) }
-  } catch {
-    return { name: "opencode-agy-cli-auth", version: "0.0.0" }
-  }
-})()
+// Match pi-agy-provider's ACP identity, including its fixed handshake version.
+const CLIENT_INFO = {
+  name: "pi-agy",
+  title: "Pi Antigravity Provider",
+  version: "1.5.0",
+}
 const MCP_SERVER_PATH = fileURLToPath(new URL("./mcp-server.mjs", import.meta.url))
 // agy exposes tools from the --ide-mcp-port server as direct functions with this prefix.
 const IDE_TOOL_PREFIX = "mcp_ide-tools_"
@@ -671,7 +668,7 @@ async function probeOfferedModels(agyPath, state) {
   let conn = null
   let timer
   try {
-    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-models-"))
+    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-agy-models-"))
     const own = await geminiDirArgs(agyPath)
     const args = ["acp", ...own.args, ...await noDefaultCustomizationsArgs(agyPath), ...await telemetryArgs(agyPath)]
     child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
@@ -1216,7 +1213,7 @@ async function ensureShimDir() {
         return shared
       }
     }
-    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-bridge-bin-"))
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-bin-"))
     if (process.platform === "win32") {
       await fs.promises.writeFile(path.join(dir, "nc.cmd"),
         windowsMcpShim(process.execPath, MCP_SERVER_PATH))
@@ -1236,8 +1233,8 @@ async function ensureShimDir() {
 // (see windowsNcBuild). It is named for the runtime and the server's source, so
 // every session and every later host reuses it. One no host has started for a
 // week is swept. null when the runtime can't build it.
-const WINDOWS_NC_PREFIX = "magpie-agy-bridge-nc-"
-const WINDOWS_NC_BUILD_PREFIX = "magpie-agy-bridge-ncbuild-"
+const WINDOWS_NC_PREFIX = "pi-agy-bridge-nc-"
+const WINDOWS_NC_BUILD_PREFIX = "pi-agy-bridge-ncbuild-"
 const WINDOWS_NC_BUILD_TIMEOUT_MS = 120_000
 // Each nc dir names the runtime that built it, so a build for a newer
 // mcp-server.mjs drops the same runtime's older ones at once: each holds a
@@ -2097,7 +2094,7 @@ class Proc {
       bin = await ensureShimDir()
       sessions.set(this.token, this)
     }
-    this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-bridge-"))
+    this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-"))
     // Follow upstream's file-sign-in/gateway fallbacks without dropping the
     // workspace rules or tool gate when no independent directory is available.
     const own = await geminiDirArgs(this.agyPath)
@@ -2186,8 +2183,7 @@ class Proc {
   async #initialize() {
     const init = await this.conn.request("initialize", {
       protocolVersion: 1,
-      // The plugin's own name. agy decides which models it offers this client,
-      // and the catalog follows what the session advertises.
+      // Use the same identity as model discovery so both see the same catalog.
       clientInfo: CLIENT_INFO,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     })

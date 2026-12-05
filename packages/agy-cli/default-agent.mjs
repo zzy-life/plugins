@@ -39,7 +39,7 @@ function windowsToolGate(allowed, { execPath = process.execPath, gate = TOOL_GAT
     }
     return `"${argument.replace(/%/g, "%%")}"`
   }
-  const args = [quote(execPath, "MAGPIE_AGY_HOOK_RUNTIME"), quote(gate, "MAGPIE_AGY_HOOK_GATE"), ...allowed.map(value => quote(value))]
+  const args = [quote(execPath, "PI_AGY_HOOK_RUNTIME"), quote(gate, "PI_AGY_HOOK_GATE"), ...allowed.map(value => quote(value))]
   return { content: `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${args.join(" ")}\r\n`, env }
 }
 
@@ -69,7 +69,7 @@ export async function writeDefaultAgentFiles(dir, { instructions, allowed, gemin
   await write(path.join(agents, "skills.json"), JSON.stringify({ exclude: await bundledSkills(geminiDir) }) + "\n")
   if (batch) await write(wrapper, batch.content)
   await write(path.join(agents, "hooks.json"), JSON.stringify({
-    "magpie-tool-gate": {
+    "pi-tool-gate": {
       PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command, timeout: 10 }] }],
     },
   }, null, 2) + "\n")
